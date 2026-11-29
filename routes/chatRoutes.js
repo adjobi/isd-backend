@@ -271,7 +271,7 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
       session.lastMessageAt = new Date();
       await session.save();
       // Compteur anti-fraude unifié : 1 tentative par message bloqué (extrait masqué).
-      const attempt = await sanctions.recordAttempt(req.user.id, { source: "chat", fields: ["text"], excerpt: text });
+      const attempt = await sanctions.recordAttempt(req.user.id, { source: "chat", fields: ["text"], excerpt: text, refused: true });
       created.forEach((m) => chat.emitMessage(io, m, session));
       if (session.status === "closed") chat.emitSession(io, session);
       return res.status(200).json({

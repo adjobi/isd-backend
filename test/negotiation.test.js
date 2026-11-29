@@ -531,11 +531,34 @@ describe("Refus, retrait, fermeture", () => {
     assert.equal((await as("post", `/api/offers/${OFFER_ID}/decline`, NANNY1)).status, 400);
   });
 
-  test("une offre avec accord ne peut plus être supprimée (400)", async () => {
-    const offer = fakeOffer({ status: "closed", acceptedProvider: P1, applications: [application(P1, { status: "accepted", stage: "accepted" })], deleteOne: mock.fn(async () => {}) });
+  test("une offre avec accord conclu ou facture ne peut plus être supprimée (409)", async () => {
+    const Invoice = require("../models/Invoice");
+    const MSG = "Cette offre a un accord conclu : elle ne peut plus être supprimée.";
+    let offer = fakeOffer({ status: "closed", acceptedProvider: P1, applications: [application(P1, { status: "accepted", stage: "accepted" })], deleteOne: mock.fn(async () => {}) });
     setup(offer);
-    assert.equal((await as("delete", `/api/offers/${OFFER_ID}`, FAMILY)).status, 400);
+    mock.method(Invoice, "exists", async () => null);
+    let res = await as("delete", `/api/offers/${OFFER_ID}`, FAMILY);
+    assert.equal(res.status, 409);
+    assert.equal(res.body.message, MSG);
+    assert.equal(res.body.code, "offer_agreed");
     assert.equal(offer.deleteOne.mock.callCount(), 0);
+    // Pas d'accepté, mais une facture émise pour l'offre : 409 aussi.
+    mock.restoreAll();
+    offer = fakeOffer({ applications: [inDiscussion(P1)], deleteOne: mock.fn(async () => {}) });
+    setup(offer);
+    mock.method(Invoice, "exists", async () => ({ _id: "f1" }));
+    res = await as("delete", `/api/offers/${OFFER_ID}`, FAMILY);
+    assert.equal(res.status, 409);
+    assert.equal(res.body.message, MSG);
+    assert.equal(offer.deleteOne.mock.callCount(), 0);
+    // Ni accord ni facture : supprimée.
+    mock.restoreAll();
+    offer = fakeOffer({ applications: [application(P2)], deleteOne: mock.fn(async () => {}) });
+    setup(offer);
+    mock.method(Invoice, "exists", async () => null);
+    res = await as("delete", `/api/offers/${OFFER_ID}`, FAMILY);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(offer.deleteOne.mock.callCount(), 1);
   });
 
   test("fermer une offre refuse les candidatures en cours et ferme leurs discussions", async () => {

@@ -43,8 +43,8 @@ describe("Vitrine publique", () => {
     mock.method(User, "find", () => q([{ ...PROVIDER, bio: "Appelez-moi au 07 01 02 03 04 ou sur WhatsApp" }]));
     mock.method(User, "countDocuments", async () => 1);
     const res = await request(app).get("/api/public/providers");
-    // Affichage (anciennes données) : réseau social → texte retiré ; numéro seul → masqué.
-    assert.equal(res.body.providers[0].bio, "");
+    // Affichage (anciennes données) : numéro masqué ; nom de réseau seul (sans identifiant) gardé.
+    assert.equal(res.body.providers[0].bio, "Appelez-moi au ••• ou sur WhatsApp");
     mock.restoreAll();
     publicRoutes.clearCache();
     mock.method(User, "find", () => q([{ ...PROVIDER, bio: "Appelez-moi au 07 01 02 03 04 le soir" }]));

@@ -125,7 +125,7 @@ describe("PUT /api/auth/profile", () => {
     const { fn } = mockUpdate();
     for (const body of [
       { bio: "Mon numéro : 07a12b34c56d78" }, { firstName: "Aya whatsapp" }, { skills: ["w h a t s a p p"] },
-      { bio: "Écrivez à aya.k@gmail.com" }, { bio: "Retrouvez-moi sur WhatsApp" }, { bio: "Mon profil : www.aya-nounou.ci" },
+      { bio: "Écrivez à aya.k@gmail.com" }, { bio: "Mon WhatsApp : aya_k" }, { bio: "Mon profil : www.aya-nounou.ci" },
       { bio: "Insta @aya_nounou" }, { skills: ["Cuisine", "facebook aya"] },
     ]) {
       fn.mock.resetCalls();

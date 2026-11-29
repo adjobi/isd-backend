@@ -6,7 +6,7 @@ const Offer = require("../models/Offer");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
 const { ChatSession, ChatMessage } = require("../models/Chat");
-const { containsChatContact } = require("../validators/contact");
+const { containsChatContact, hasContactIntent } = require("../validators/contact");
 const { encrypt, decrypt } = require("../utils/crypto");
 const { tokenFor, buildApp } = require("./helpers");
 
@@ -54,8 +54,15 @@ describe("Détection des coordonnées dans le chat", () => {
   test("bloque numéros (même déguisés), emails, liens et réseaux sociaux", () => {
     for (const t of ["07 09 10 25 24", "0709102524", "+225 07 09 10 25 24", "07-09-10-25-24", "07 . 09 . 10 . 25 . 24",
       "zéro sept zéro neuf dix vingt cinq vingt quatre", "jean arobase gmail point com", "jean@gmail.com",
-      "écris-moi sur wa", "mon Facebook c’est Jean", "@jean_k", "www.jean.ci", "mon insta"]) {
+      "écris-moi sur wa : jean_k", "mon Facebook c’est Jean", "@jean_k", "www.jean.ci", "mon insta jeank"]) {
       assert.ok(containsChatContact(t), t);
+    }
+  });
+  test("nom de réseau seul, sans identifiant : rappel discret, jamais un blocage", () => {
+    for (const t of ["écris-moi sur wa", "mon insta", "Voici son whatsapp", "Je connais bien Tiktok", "Wa, je suis sérieuse",
+      "wassap", "wtsp", "viber", "discord", "on se parle sur tg", "youtube", "fesse bouc", "cherche moi sur le livre des visages"]) {
+      assert.equal(containsChatContact(t), false, t);
+      assert.equal(hasContactIntent(t), true, t);
     }
   });
   test("déjoue les contournements : Unicode, invisibles, homoglyphes, épellation, leet, mélanges", () => {
@@ -71,7 +78,7 @@ describe("Détection des coordonnées dans le chat", () => {
     assert.equal(containsChatContact("Écrivez-nous sur notre WhatsApp : +225 07 09 10 25 24", isd), false);
     assert.equal(containsChatContact("ou par email contact@isd.ci", isd), false);
     assert.ok(containsChatContact("Écrivez-nous sur notre WhatsApp : +225 07 09 10 25 24"));
-    for (const t of ["Son numéro : 05 44 33 22 11", "Voici son whatsapp", "écrivez à awa@gmail.com"]) assert.ok(containsChatContact(t, isd), t);
+    for (const t of ["Son numéro : 05 44 33 22 11", "Voici son whatsapp : awa_k", "écrivez à awa@gmail.com"]) assert.ok(containsChatContact(t, isd), t);
   });
   test("laisse passer dates, prix, âges et horaires", () => {
     for (const t of ["Je peux commencer le 01/12/2026 à 7h30", "60 000 FCFA par mois, c’est bien", "Mes enfants ont 3 et 6 ans",
@@ -194,7 +201,7 @@ describe("Messages", () => {
   test("3e infraction de la même partie : chat fermé, l'autre partie prévenue", async () => {
     const session = fakeSession({ warnings: { family: 0, provider: 2 } });
     const { created, notifs } = setup(session);
-    const res = await as("post", `${S}/messages`, NANNY, { text: "mon whatsapp" });
+    const res = await as("post", `${S}/messages`, NANNY, { text: "mon whatsapp : aya_k" });
     assert.equal(res.body.closed, true);
     assert.equal(session.status, "closed");
     assert.equal(session.closedReason, "contact_sharing");
@@ -455,8 +462,9 @@ describe("Revue de sécurité : filtre de coordonnées renforcé", () => {
   });
 
   test("bloque messageries et réseaux (abréviations, fautes, Facebook déguisé)", () => {
-    for (const t of ["wassap", "wasap", "watsp", "wtsp", "wsp", "wpp", "whatsa", "w.a", "viber", "skype", "discord", "botim", "wechat", "on se parle sur tg",
-      "youtube", "fesse bouc", "face bouk", "fbk", "mon profil fcbk Jean Kouassi", "cherche moi sur le livre des visages"]) {
+    for (const t of ["wassap : jean_k", "wasap jean", "watsp 0709", "wtsp: jean", "wsp jean_k", "wpp jean", "whatsa: jean", "w.a", "viber : jean.k", "skype jean_k",
+      "discord: jean", "botim jean", "wechat jean.k", "on se parle sur tg : jean", "youtube.com/jean", "fesse bouc jean", "face bouk : jean", "fbk jean",
+      "mon profil fcbk Jean Kouassi", "cherche moi sur le livre des visages : jean"]) {
       assert.ok(containsChatContact(t), t);
     }
   });
@@ -530,7 +538,7 @@ describe("Revue de sécurité : chat", () => {
   test("blocage : tentative comptée sur le compte", async () => {
     setup(fakeSession());
     const strikes = mock.method(User, "findByIdAndUpdate", () => q({ contactStrikes: 2 }));
-    await as("post", `${S}/messages`, FAMILY, { text: "mon whatsapp" });
+    await as("post", `${S}/messages`, FAMILY, { text: "mon whatsapp : aya_k" });
     assert.equal(String(strikes.mock.calls[0].arguments[0]), FAMILY_ID);
     const update = strikes.mock.calls[0].arguments[1];
     assert.deepEqual(update.$inc, { fraudAttempts: 1, contactStrikes: 1 });
@@ -542,7 +550,7 @@ describe("Revue de sécurité : chat", () => {
     setup(session);
     const offer = { _id: OFFER_ID, family: FAMILY_ID, status: "open", applications: [{ provider: PROVIDER_ID, status: "pending", stage: "salary" }], saves: 0, async save() { this.saves += 1; } };
     mock.method(Offer, "findById", async () => offer);
-    const res = await as("post", `${S}/messages`, NANNY, { text: "mon whatsapp" });
+    const res = await as("post", `${S}/messages`, NANNY, { text: "mon whatsapp : aya_k" });
     assert.equal(res.body.closed, true);
     assert.equal(offer.applications[0].stage, "rejected");
     assert.equal(offer.applications[0].closedReason, "contact_sharing");

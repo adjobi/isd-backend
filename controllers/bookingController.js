@@ -96,7 +96,7 @@ exports.createBooking = async (req, res) => {
     }
     if (pricingType !== undefined && !["hour", "day", "session", "month"].includes(pricingType)) errors.pricingType = "Unité de tarif invalide";
 
-    const moderation = await sanctions.moderate(req.user.id, contact, "booking");
+    const moderation = await sanctions.moderate(req.user.id, contact, "booking", errors);
     if (Object.keys(errors).length) {
       return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors, ...(moderation ? { moderation } : {}) });
     }

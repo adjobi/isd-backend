@@ -157,6 +157,8 @@ function digitText(s) {
   t = t.replace(/(?<!\d)\d{1,3}(?:[\s.]\d{3})+(?![\d])/g, BREAK);
   t = t.replace(/(?<!\d)\d+000(?!\d)/g, BREAK);
   t = t.replace(/(?<!\d)\d+\s*(?:fcfa|f cfa|cfa|francs?|mille|k)\b/g, BREAK);
+  // Années (« nés en 2018 et 2020, 2022 ») ; un numéro écrit d'un bloc reste vu par DIGIT_RUN.
+  t = t.replace(/(?<!\d)(?:19|20)\d{2}(?!\d)/g, BREAK);
   return t;
 }
 
@@ -180,6 +182,24 @@ function digitGroups(t) {
   return groups;
 }
 
+// Suite de montants ou d'années (« 50 000 - 60 000 FCFA », « 25000/30000 », « 2018-2020 ») :
+// jamais un numéro. Chaque groupe (séparé par « - », « / » ou « , ») doit être un montant
+// (multiple de 500 entre 500 et 2 000 000, sans 0 initial ; ou suivi d'une devise) ou une année.
+const CURRENCY_AFTER = /^\s*(?:f\s?cfa|cfa|francs?|f|k|mille)\b/;
+const isYear = (g) => /^(?:19|20)\d{2}$/.test(g);
+function isAmount(g) {
+  if (!/^[1-9]\d{0,2}(?:[ .]\d{3})+$|^[1-9]\d{2,6}$/.test(g)) return false;
+  const n = Number(g.replace(/[ .]/g, ""));
+  return n >= 500 && n <= 2000000 && n % 500 === 0;
+}
+function amountsOrYears(match, after = "") {
+  const groups = match.trim().split(/\s*[-/,]\s*/).filter(Boolean);
+  if (groups.length < 2) return false;
+  const currency = CURRENCY_AFTER.test(after);
+  return groups.every((g) => isAmount(g) || isYear(g) || (currency && /^[1-9][\d .]*$/.test(g)))
+    && (groups.every(isYear) || !groups.some(isYear));
+}
+
 // Formes des numéros ivoiriens : mobiles 01/05/07 et fixes 21/25/27, 10 chiffres, indicatif 225 facultatif.
 const IVORIAN = /(?:225)?0[157]\d{8}|(?:225)?2[157]\d{8}/g;
 function ivorianNumbers(digits) {
@@ -195,10 +215,14 @@ function hasPhoneNumber(s, allowPhones) {
   // Dans une suite qui contient déjà un chiffre : o → 0, i / l / | → 1.
   const variants = [s, words].map((v) => v.replace(/[0-9oil|]*\d[0-9oil|]*/g, (tok) => tok.replace(/o/g, "0").replace(/[il|]/g, "1")));
   for (const v of variants) {
-    for (const m of v.match(DIGIT_RUN) || []) {
+    const run = new RegExp(DIGIT_RUN.source, "g");
+    let x;
+    while ((x = run.exec(v))) {
+      const m = x[0];
       const digits = m.replace(/\D/g, "");
       if (digits.length < 8) continue;
       if (digits.length === 8 && DATE_ONLY.test(m)) continue;
+      if (amountsOrYears(m, v.slice(x.index + m.length))) continue;
       if (allowPhones.some((p) => digits === p || digits === p.slice(-10) || digits === `00${p}`)) continue;
       return true;
     }
@@ -233,14 +257,32 @@ function phoneAcrossMessages(fragments, { allowPhones = [] } = {}) {
 
 // Intention de partager ses coordonnées, sans coordonnée : signalée, jamais bloquée.
 const INTENT = /\b(?:(?:mon|ma|notre|ton|ta|votre|ses?|son)\s+(?:numero|num|tel|telephone|portable|contact|mail|e-?mail|adresse mail)|(?:appelle|appel|appelez|bipe|bipez|biper|contacte|contactez|joins|joignez|ecris|ecrivez|texte|sms)[- ]?(?:moi|nous)|donne(?:[- ]moi)?\s+ton\s+(?:numero|num|contact|tel))\b/;
-const hasContactIntent = (text) => INTENT.test(normalize(text));
+const mentionsSocialNetwork = (text) => mentionsSocial(normalize(text));
+const hasContactIntent = (text) => { const s = normalize(text); return INTENT.test(s) || mentionsSocial(s); };
 
 // Mots-clés longs : tolèrent 2 séparateurs entre les lettres, et le « leet » (0→o, 4→a…).
 const LONG_KEYWORDS = ["whatsapp", "whatsap", "watsap", "watsapp", "ouatsap", "wassap", "facebook", "messenger", "instagram", "telegram", "snapchat",
   "tiktok", "linkedin", "twitter", "gmail", "yahoo", "hotmail", "outlook", "icloud", "arobase", "protonmail",
   "viber", "skype", "discord", "botim", "wechat", "youtube"];
 const LEET = { 0: "o", 1: "i", 3: "e", 4: "a", 5: "s", 7: "t", 8: "b", "@": "a", $: "s" };
-const SPACED_KEYWORDS = new RegExp(`(?:^|[^a-z])(?:${LONG_KEYWORDS.map((k) => k.split("").join("[^a-z0-9]{0,2}")).join("|")})`);
+const SPACED_KEYWORDS = new RegExp(`(?:^|[^a-z])(?:${LONG_KEYWORDS.map((k) => k.split("").join("[^a-z0-9]{0,2}")).join("|")})`, "g");
+const EMAIL_PROVIDERS = new Set(["gmail", "yahoo", "hotmail", "outlook", "icloud", "arobase", "protonmail"]);
+// Mot-clé long écrit d'un bloc (« whatsapp ») : géré par socialWithIdentifier ; sauf fournisseur d'email.
+// Épelé / coupé / leet : toujours un contact. Suivi d'une lettre (« discorde », « telegramme ») : autre mot.
+function spacedKeyword(text, original = null) {
+  SPACED_KEYWORDS.lastIndex = 0;
+  let m;
+  while ((m = SPACED_KEYWORDS.exec(text))) {
+    const start = m.index + (m[0].length - m[0].replace(/^[^a-z]/, "").length);
+    const end = m.index + m[0].length;
+    const word = text.slice(start, end);
+    if (/[a-z]/.test(text[end] || "")) continue;
+    if (/[^a-z]/.test(word) || EMAIL_PROVIDERS.has(word)) return true;
+    // Version « leet » : des chiffres remplaçaient des lettres à cet endroit → déguisement.
+    if (original !== null && original.slice(start, end) !== word) return true;
+  }
+  return false;
+}
 
 const PATTERNS = [
   // Numéro écrit entièrement en lettres : au moins 6 nombres à la suite
@@ -253,16 +295,61 @@ const PATTERNS = [
   // Liens et noms de domaine
   /(?:https?:\/\/|www\.)/,
   /\b[a-z0-9-]+\.(?:com|ci|net|org|fr|me|io|ly|co|app)\b/,
-  // Réseaux sociaux et messageries (abréviations et fautes courantes)
-  /\b(?:whats\s*app|whatsap|watsap|ouatsap|wa\.me|wa|facebook|fb|messenger|insta(?:gram)?|ig|tik\s*tok|snap(?:\s*chat)?|telegram|t\.me|signal|imo|linkedin|twitter)\b/,
-  /\b(?:wh?ass?app?|wh?atsp|wtsp|wsp|wpp|whatsa|w\.a|viber|skype|discord|botim|we\s*chat|tg|you\s*tube)\b/,
-  // Facebook déguisé : « fesse bouc », « face bouk », « fbk », « fcbk », « livre des visages »
-  /\b(?:fe(?:ss?e?|ce|s)|fa(?:ce|ss?e?|is))\s*-?\s*b(?:ou|oo|u)(?:c|k|q)\b|\bf(?:c)?bk\b|\blivre\s+des\s+visages\b/,
+  // Liens de messagerie : toujours un contact
+  /\b(?:wa\.me|t\.me|w\.a)\b/,
   // Pseudo @...
   /(?:^|\s)@[a-z0-9_.]{3,}/,
-  // Pages de liens et réseaux plus récents
-  /\blinktr\.?ee\b|\blinktree\b|\bthreads\b|\bfaceb+o+k\b/,
+  // Pages de liens
+  /\blinktr\.?ee\b|\blinktree\b/,
 ];
+
+// Réseaux sociaux et messageries : le NOM seul (« Je connais bien Tiktok », « Wa, je suis sérieuse »)
+// n'est pas une coordonnée (rappel au plus, voir hasContactIntent). Il le devient avec un
+// identifiant à côté : « mon tiktok c'est aya_k », « insta : aya », « tiktok aya », « ayakouassi sur ig ».
+const SOCIAL_RE = new RegExp(String.raw`\b(?:whats\s*app|whatsap|watsap|ouatsap|wa|facebook|fb|messenger|insta(?:gram)?|ig|tik\s*tok|snap(?:\s*chat)?|telegram|signal|imo|linkedin|twitter|wh?ass?app?|wh?atsp|wtsp|wsp|wpp|whatsa|viber|skype|discord|botim|we\s*chat|tg|you\s*tube|threads|faceb+o+k|(?:fe(?:ss?e?|ce|s)|fa(?:ce|ss?e?|is))\s*-?\s*b(?:ou|oo|u)(?:c|k|q)|f(?:c)?bk|livre\s+des\s+visages)\b`, "g");
+// Mots courants qui ne sont pas un identifiant (après ou avant un nom de réseau).
+const STOPWORDS = new Set(("je j tu il elle on nous vous ils elles me moi te toi se le la les l un une des du de d au aux en et ou mais donc or ni car "
+  + "pour par avec sans sur sous dans chez vers ce cet cette ces mon ma mes ton ta tes son sa ses notre nos votre vos leur leurs "
+  + "qui que quoi dont ne pas plus tres bien aussi tout tous toute toutes souvent toujours jamais parfois beaucoup peu "
+  + "est es suis sont sommes etes ai as a avons avez ont etait sera fait faire utilise utiliser connais connait aime adore poste "
+  + "page compte groupe profil appli application reseau reseaux social sociaux merci bonjour bonsoir svp oui non ok "
+  + "si comme quand alors deja encore ici la-bas apres avant depuis pendant entre selon contre").split(/\s+/));
+const IDENT = /[_.@\d]/;
+const wordsIn = (text) => (text.match(/[a-z0-9_.@'-]+/g) || []).map((w) => w.replace(/^'+|'+$/g, ""));
+const isPlainWord = (w) => !!w && /^[a-z][a-z'-]*$/.test(w) && !STOPWORDS.has(w) && !STOPWORDS.has(w.split("'").pop());
+// Avant « sur / via » : un verbe (« retrouvez-moi sur WhatsApp », « je poste sur… ») n'est pas un pseudo.
+const isVerbLike = (w) => /-(?:moi|nous|vous|toi|les|le|la)$/.test(w) || /(?:ez|er|ons|ir)$/.test(w);
+
+function socialWithIdentifier(s) {
+  const total = wordsIn(s).length;
+  SOCIAL_RE.lastIndex = 0;
+  let m;
+  while ((m = SOCIAL_RE.exec(s))) {
+    const after = s.slice(m.index + m[0].length);
+    const before = s.slice(0, m.index);
+    // « insta : aya », « fb: Aya Kouassi », « mon tiktok c'est ayak », « -> aya »
+    const labelled = /^\s*(?:[:=]|->|c'est|c est|cest)\s*([a-z0-9_.@'-]+)/.exec(after);
+    if (labelled && (IDENT.test(labelled[1]) || isPlainWord(labelled[1]))) return true;
+    // Identifiant collé (« tiktok aya_k », « fb 0701… »)
+    const next = /^\s*@?([a-z0-9_.@'-]+)/.exec(after);
+    const prev = /([a-z0-9_.@'-]+)\s+(?:sur|on|via|par)?\s*$/.exec(before);
+    if (next && IDENT.test(next[1]) && /[a-z0-9]/.test(next[1])) return true;
+    if (prev && IDENT.test(prev[1]) && /[a-z0-9]/.test(prev[1])) return true;
+    // Texte court « nom + réseau » : « tiktok aya », « faceboook aya », « ayakouassi sur ig »
+    if (total <= 4) {
+      if (next && /^\s+/.test(after) && isPlainWord(next[1]) && !/^\s*[,;!?]/.test(after)) return true;
+      const name = /([a-z][a-z'-]*)\s+(?:sur|on|via)\s*$/.exec(before);
+      if (name && isPlainWord(name[1]) && !isVerbLike(name[1])) return true;
+    }
+    // « mon profil fcbk Jean », « page insta aya »
+    if (/\b(?:profil|page|compte|nom|pseudo)\s*$/.test(before) && next && /^\s+/.test(after) && isPlainWord(next[1])) return true;
+    // « mon insta ayak »
+    if (/\b(?:mon|ma|notre|mes)\s*$/.test(before) && next && /^\s+/.test(after) && isPlainWord(next[1])) return true;
+  }
+  return false;
+}
+// Nom de réseau présent (même seul) : sert au rappel discret, jamais à un refus.
+const mentionsSocial = (s) => { SOCIAL_RE.lastIndex = 0; return SOCIAL_RE.test(s); };
 
 // Une faute de frappe tolérée sur les mots-clés longs (« faceboook », « whatsaap », « instagam ») :
 // distance d'édition ≤ 1 pour les mots-clés de 8 lettres et plus.
@@ -282,7 +369,8 @@ function editDistanceAtMost1(a, b) {
   }
   return edits + (a.length - i) + (b.length - j) <= 1;
 }
-const hasFuzzyKeyword = (s) => (s.match(/[a-z]{7,11}/g) || []).some((w) => FUZZY_KEYWORDS.some((k) => editDistanceAtMost1(w, k)));
+// Faute de frappe sur un nom de réseau : même règle que le nom exact (identifiant à côté).
+const fuzzyToKeyword = (s) => s.replace(/[a-z]{7,11}/g, (w) => (FUZZY_KEYWORDS.some((k) => k !== w && editDistanceAtMost1(w, k)) ? "facebook" : w));
 
 // Options (réponses de l'équipe ISD) : les coordonnées d'ISD elle-même restent autorisées.
 //   allowPhones : numéros au format international sans « + » (ex. "2250709102524")
@@ -299,8 +387,13 @@ function containsChatContact(text, { allowPhones = [], allowEmails = [], allowIs
   const w = wordsToDigits(s);
   if (w.longest >= 4 && digitGroups(digitText(w.text)).some((g) => /^0[1-9]\d{4,}/.test(g))) return true;
   if (PATTERNS.some((re) => re.test(s))) return true;
-  const leet = s.replace(/[0134578@$]/g, (c) => LEET[c]);
-  return SPACED_KEYWORDS.test(s) || SPACED_KEYWORDS.test(leet) || hasFuzzyKeyword(s) || hasFuzzyKeyword(leet);
+  if (socialWithIdentifier(s) || socialWithIdentifier(fuzzyToKeyword(s))) return true;
+  // Nom de réseau écrit avec des lettres d'un autre alphabet ou en pleine chasse (« fасеbооk »,
+  // « ｗｈａｔｓａｐｐ ») : déguisement délibéré → contact.
+  if (/[\u0370-\u03ff\u0400-\u04ff\uff00-\uffef\u{1d400}-\u{1d7ff}]/u.test(String(text || "")) && mentionsSocial(s)) return true;
+  // Mots-clés épelés, coupés ou en « leet » (« w h a t s a p p », « faceb00k ») : déguisement
+  // délibéré → toujours un contact. Fournisseurs d'email (gmail, yahoo…) : toujours un contact.
+  return spacedKeyword(s) || spacedKeyword(s.replace(/[0134578@$]/g, (c) => LEET[c]), s);
 }
 
 // ---------- Masquage (profils, offres, candidatures) ----------
@@ -353,6 +446,7 @@ function maskContacts(text) {
   while ((m = run.exec(variant))) {
     const digits = m[0].replace(/\D/g, "");
     if (digits.length < 8 || (digits.length === 8 && DATE_ONLY.test(m[0]))) continue;
+    if (amountsOrYears(m[0], variant.slice(m.index + m[0].length))) continue;
     add(m.index, m.index + m[0].length);
   }
   if (!ranges.length) return original;
@@ -408,4 +502,4 @@ function maskForDisplay(text) {
 // Un texte réduit à des masques et de la ponctuation (élément de liste vide après masquage).
 const onlyMasks = (s) => !String(s || "").replace(/•/g, "").replace(/[\p{P}\p{S}\s]/gu, "");
 
-module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, MASK };
+module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, mentionsSocialNetwork, MASK };

@@ -618,7 +618,7 @@ async function decidePhoto(req, res, approve) {
     console.error("signalement photo_review", err.message);
   }
   // Photo refusée pour coordonnées : tentative comptée (échelle de sanctions habituelle).
-  if (!approve && fraud) await sanctions.recordAttempt(user._id, { source: "photo", fields: ["photo"], excerpt: "[photo refusée par l'équipe ISD]" });
+  if (!approve && fraud) await sanctions.recordAttempt(user._id, { source: "photo", fields: ["photo"], excerpt: "[photo refusée par l'équipe ISD]", refused: true });
   await audit(req, approve ? "photo_approved" : "photo_rejected", { userId: String(user._id), fraud, note: n.note });
   await Notification.create({
     userId: user._id, type: "system_alert",

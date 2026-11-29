@@ -53,10 +53,10 @@ const quiet = () => {
   return reports;
 };
 
-const { registerLimiter } = require("../routes/authRoutes");
+const { registerLimiter, profileLimiter } = require("../routes/authRoutes");
 const { limiters: offerLimiters } = require("../routes/offerRoutes");
 const reset = () => {
-  mock.restoreAll(); sanctions.clearCache(); throttle.reset(); registerLimiter.reset();
+  mock.restoreAll(); sanctions.clearCache(); throttle.reset(); registerLimiter.reset(); profileLimiter.reset();
   Object.values(offerLimiters).forEach((l) => l.reset());
 };
 after(() => photoScan.shutdown());
@@ -555,7 +555,7 @@ describe("Revue de sécurité : emails, liens et réseaux refusés (pas masqués
     // un masque collé à un identifiant (« _ », « . », chiffres)
     "aya_k 0709102524", "0709102524.aya",
     // nouveaux mots-clés et fautes de frappe
-    "linktr.ee/aya", "sur Threads : aya", "faceboook aya", "mon whatsaap",
+    "linktr.ee/aya", "sur Threads : aya", "faceboook aya", "whatsaap : aya_k",
   ];
 
   test("chaque exemple : refus du champ, rien de laissé en clair", () => {
@@ -573,7 +573,7 @@ describe("Revue de sécurité : emails, liens et réseaux refusés (pas masqués
       assert.match(res.body.errors.bio, /coordonnées/);
       assert.equal(res.body.moderation.refused, true);
       assert.equal(res.body.moderation.masked, false);
-      assert.ok(res.body.moderation.warning.startsWith(sanctions.ALERT));
+      assert.ok(res.body.moderation.warning.startsWith(sanctions.ALERT_REFUSED));
       assert.equal(fn.mock.callCount(), 1, "une seule écriture : le compteur");
       assert.doesNotMatch(fn.mock.calls[0].arguments[1].$push.fraudLog.$each[0].excerpt, /gmail|yahoo|aya_k|\d{4}/);
     }
@@ -844,5 +844,93 @@ describe("Revue de sécurité : facture", () => {
     assert.equal(res.status, 200);
     assert.equal(i.saves, 0);
     assert.equal(res.body.invoice.amount, 6000);
+  });
+});
+
+describe("Révision 3 : faux positifs, erreurs de validation, extraits, message de refus", () => {
+  afterEach(reset);
+  const { containsChatContact, hasContactIntent } = require("../validators/contact");
+
+  test("montants et années successifs, nom de réseau seul : acceptés tels quels", () => {
+    for (const t of ["Mes tarifs : 50 000 - 60 000 FCFA selon les horaires", "Budget : 50 000 / 60 000", "Tarifs : 25000/30000",
+      "Prix: 25 000 / 30 000 / 35 000", "J'ai gardé des enfants nés en 2018 et 2020, 2022", "Wa, je suis sérieuse", "Je connais bien Tiktok",
+      "Retrouvez-moi sur WhatsApp", "Disponible 2018-2020", "J'ai de la discorde"]) {
+      assert.deepEqual(screenContact(t), { value: t, masked: false, refused: false }, t);
+      assert.equal(containsChatContact(t), false, t);
+    }
+    assert.equal(hasContactIntent("Je connais bien Tiktok"), true, "rappel discret seulement");
+  });
+
+  test("toujours refusés : réseau + identifiant, liens courts, numéros déguisés en montants", () => {
+    for (const t of ["mon tiktok c'est aya_k", "wa.me/2250709102524", "mon insta ayak", "facebook aya", "faceb00k aya", "w h a t s a p p moi",
+      "07-50-00-00-00", "0720 2018 20", "07 000 / 10 500", "Mon WhatsApp : 0712345678", "Insta @aya_nounou"]) {
+      assert.ok(containsChatContact(t), t);
+    }
+  });
+
+  test("prénom ou nom : même un nom de réseau seul est refusé", async () => {
+    mock.method(User, "findById", () => q({ _id: USER_ID, photo: "" }));
+    counter({});
+    quiet();
+    const res = await as("put", "/api/auth/profile", NANNY, { firstName: "Tiktok" });
+    assert.equal(res.status, 400);
+    assert.ok(res.body.errors.firstName);
+  });
+
+  test("400 pour une autre erreur (tarif invalide) : rien compté, pas de moderation", async () => {
+    const fn = counter({});
+    mock.method(User, "findById", () => q({ _id: USER_ID, photo: "" }));
+    const notes = quiet();
+    const res = await as("put", "/api/auth/profile", NANNY, { pricingAmount: 12, bio: "Appelez le 0709102524" });
+    assert.equal(res.status, 400);
+    assert.ok(res.body.errors.pricingAmount);
+    assert.equal(res.body.moderation, undefined);
+    assert.equal(fn.mock.callCount(), 0, "aucune tentative");
+    assert.equal(notes.notifs.mock.callCount(), 0);
+  });
+
+  test("offre et réservation : erreur d'un autre champ → rien compté ; refus de coordonnées → compté", async () => {
+    const fn = counter({});
+    quiet();
+    let res = await as("post", "/api/offers", FAMILY, { title: "Garde", description: "Appelez le 0709102524", city: "Abidjan", serviceType: "nanny", pricingAmount: 12 });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.moderation, undefined);
+    assert.equal(fn.mock.callCount(), 0);
+    mock.restoreAll();
+    const fn2 = counter({});
+    quiet();
+    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000c7", role: "nanny" }));
+    require("../routes/bookingRoutes").bookingLimiter.reset();
+    const express = require("express");
+    const a = express();
+    a.use(express.json());
+    a.use("/api/bookings", require("../routes/bookingRoutes"));
+    const post = (body) => request(a).post("/api/bookings").set("Authorization", `Bearer ${FAMILY}`).send(body);
+    res = await post({ providerId: "64b0000000000000000000c7", city: "Abidjan", price: 12, description: "Appelez le 0709102524" });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.moderation, undefined);
+    assert.equal(fn2.mock.callCount(), 0);
+    res = await post({ providerId: "64b0000000000000000000c7", city: "Abidjan", price: 12, description: "Écrivez-moi : aya@gmail.com" });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.moderation.refused, true, "le refus de coordonnées reste compté");
+    assert.equal(fn2.mock.callCount(), 1);
+  });
+
+  test("extrait : numéro réparti entre plusieurs champs jamais lisible une fois réuni", () => {
+    const e = sanctions.safeExcerpt("Disponible 07 07 07 | 07 07");
+    assert.doesNotMatch(e, /\d/);
+    assert.equal(sanctions.safeExcerpt("Enfants de 3 et 6 ans"), "Enfants de 3 et 6 ans");
+  });
+
+  test("contenu refusé : message « Contenu refusé » ; masqué : « Coordonnées masquées »", async () => {
+    assert.equal(sanctions.ALERT_REFUSED, "⚠️ Contenu refusé. Partager un numéro, un email ou un réseau social avant le paiement de la facture ISD est interdit. Les tentatives de fraude sont sévèrement punies : vous risquez d'être banni de l'application.");
+    counter({});
+    const notes = quiet();
+    const refused = await sanctions.moderate(USER_ID, { masked: [], refused: ["bio"], excerpts: ["x"] }, "profile");
+    assert.equal(refused.warning, `${sanctions.ALERT_REFUSED} Avertissement 1/3`);
+    assert.equal(notes.notifs.mock.calls[0].arguments[0].title, "Contenu refusé");
+    const masked = await sanctions.moderate(USER_ID, { masked: ["bio"], refused: [], excerpts: ["x"] }, "profile");
+    assert.ok(masked.warning.startsWith(sanctions.ALERT));
+    assert.equal(notes.notifs.mock.calls[1].arguments[0].title, "Coordonnées masquées");
   });
 });

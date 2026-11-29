@@ -114,7 +114,7 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
 
     // Coordonnées masquées ou refusées : une seule tentative comptée pour la requête.
     const onlyPhoto = contact.refused.length === 1 && contact.refused[0] === "photo" && !contact.masked.length;
-    const moderation = await sanctions.moderate(req.user.id, contact, onlyPhoto ? "photo" : "profile");
+    const moderation = await sanctions.moderate(req.user.id, contact, onlyPhoto ? "photo" : "profile", errors);
     if (Object.keys(errors).length > 0) {
       const keys = Object.keys(errors);
       const message = keys.length === 1 && (keys[0] === "photo" || code === "blocked_identity") ? errors[keys[0]] : "Merci de corriger les champs en surbrillance";
@@ -184,3 +184,4 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
 
 module.exports = router;
 module.exports.registerLimiter = registerLimiter;
+module.exports.profileLimiter = profileLimiter;

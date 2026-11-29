@@ -20,7 +20,7 @@ const AVAILABILITY = ["available", "busy", "away", "holiday"];
 // masquage fait refuser le champ. Même détecteur que le chat (validators/contact.js).
 // Prénom / nom : toujours refusés (pas de masquage). Chaque cas est noté dans `contact`
 // ({ masked, refused, excerpts }) : l'appelant compte UNE tentative par requête (services/sanctions.js).
-const { containsChatContact, screenContact, onlyMasks, messageDigits, phoneAcrossMessages } = require("./contact");
+const { containsChatContact, screenContact, onlyMasks, messageDigits, phoneAcrossMessages, mentionsSocialNetwork } = require("./contact");
 const containsContact = (text) => containsChatContact(text);
 const CONTACT_MESSAGE = "Pas de téléphone, email, lien ni réseau social ici : vos coordonnées sont partagées après paiement de la facture ISD.";
 
@@ -80,7 +80,8 @@ function readText(v, { field, min = 0, max, label, errors, contact, publicText =
   if (s.length > max) { errors[field] = `${label} : ${max} caractères maximum`; return undefined; }
   if (!publicText) return s;
   if (!mask) {
-    if (containsContact(s)) {
+    // Prénom / nom : même un nom de réseau seul est refusé.
+    if (containsContact(s) || mentionsSocialNetwork(s)) {
       errors[field] = CONTACT_MESSAGE;
       if (contact) { contact.refused.push(field); contact.excerpts.push(s); }
       return undefined;

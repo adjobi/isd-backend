@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const router = express.Router();
 const auth = require("../middleware/authMiddleware");
 const Offer = require("../models/Offer");
+const Invoice = require("../models/Invoice");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
 const { ChatMessage } = require("../models/Chat");
@@ -293,7 +294,6 @@ router.post("/", auth, restricted, offerWriteLimiter, async (req, res) => {
     if (!familyOnly(req, res)) return undefined;
     const { data, errors, contact } = validateOffer(req.body);
     checkSplitContact({ data, stored: null, fields: OFFER_TEXT_FIELDS, errors, contact });
-    const moderation = await sanctions.moderate(req.user.id, contact, "offer");
     const { targetProvider } = req.body || {};
     let provider = null;
     if (targetProvider !== undefined && targetProvider !== null && targetProvider !== "") {
@@ -310,6 +310,7 @@ router.post("/", auth, restricted, offerWriteLimiter, async (req, res) => {
         }
       }
     }
+    const moderation = await sanctions.moderate(req.user.id, contact, "offer", errors);
     if (Object.keys(errors).length) {
       return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors, ...(moderation ? { moderation } : {}) });
     }
@@ -409,7 +410,7 @@ router.put("/:id", auth, restricted, offerWriteLimiter, async (req, res) => {
     if (offer.targetProvider) return res.status(400).json({ message: "Une proposition directe se discute avec le prestataire dans la discussion" });
     const { data, errors, contact } = validateOffer(req.body, { partial: true, serviceType: offer.serviceType });
     checkSplitContact({ data, stored: offer, fields: OFFER_TEXT_FIELDS, errors, contact });
-    const moderation = await sanctions.moderate(req.user.id, contact, "offer");
+    const moderation = await sanctions.moderate(req.user.id, contact, "offer", errors);
     if (Object.keys(errors).length) {
       return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors, ...(moderation ? { moderation } : {}) });
     }
@@ -450,8 +451,9 @@ router.delete("/:id", auth, async (req, res) => {
     const offer = await Offer.findById(req.params.id);
     if (!offer) return res.status(404).json({ message: "Offre introuvable" });
     if (idOf(offer.family) !== req.user.id) return res.status(403).json({ message: "Non autorisé" });
-    if (offer.acceptedProvider || offer.applications.some((a) => a.status === "accepted")) {
-      return res.status(400).json({ message: "Un accord a été conclu sur cette offre : elle ne peut plus être supprimée." });
+    // Accord conclu ou facture émise : l'offre reste (historique, engagements, paiement).
+    if (offer.acceptedProvider || offer.applications.some((a) => a.status === "accepted") || await Invoice.exists({ offerId: offer._id })) {
+      return res.status(409).json({ code: "offer_agreed", message: "Cette offre a un accord conclu : elle ne peut plus être supprimée." });
     }
     const sendNotices = closePending(offer, "La famille a retiré cette offre.", req.app.get("io"));
     await offer.deleteOne();
@@ -483,7 +485,7 @@ router.post("/:id/apply", auth, restricted, applyLimiter, async (req, res) => {
       return res.status(400).json({ message: apps.stageOf(previous) === "withdrawn" ? "Vous vous êtes retiré de cette offre : vous ne pouvez plus y candidater." : "Vous avez déjà candidaté" });
     }
     const msg = readMessage((req.body || {}).message);
-    const moderation = await sanctions.moderate(req.user.id, msg.contact, "application");
+    const moderation = await sanctions.moderate(req.user.id, msg.contact, "application", msg.error ? { message: msg.error } : null);
     if (msg.error) return res.status(400).json({ message: msg.error, errors: { message: msg.error }, ...(moderation ? { moderation } : {}) });
 
     offer.applications.push({

@@ -21,6 +21,7 @@ const LOG_MAX = 50;
 const EXCERPT_MAX = 160;
 
 const ALERT = "⚠️ Coordonnées masquées. Partager un numéro, un email ou un réseau social avant le paiement de la facture ISD est interdit. Les tentatives de fraude sont sévèrement punies : vous risquez d'être banni de l'application.";
+const ALERT_REFUSED = "⚠️ Contenu refusé. Partager un numéro, un email ou un réseau social avant le paiement de la facture ISD est interdit. Les tentatives de fraude sont sévèrement punies : vous risquez d'être banni de l'application.";
 const BANNED_MESSAGE = "Ce compte a été fermé pour non-respect des règles d'ISD.";
 const SOURCE_LABELS = {
   chat: "message dans une discussion",
@@ -44,6 +45,9 @@ function safeExcerpt(text) {
     s = s.replace(/\S+/g, (w) => (/[@_.\d\p{Nd}]/u.test(w) || containsChatContact(w) ? "•••" : w));
     if (containsChatContact(s)) s = s.replace(/[\p{L}\p{N}]/gu, "•");
   }
+  // Numéro réparti entre plusieurs champs ou fragments (« 0709 | 1025 | 24 ») : une fois les
+  // fragments réunis, assez de chiffres pour former un numéro → tous les chiffres masqués.
+  if ((s.match(/\p{Nd}/gu) || []).length >= 8) s = s.replace(/\p{Nd}/gu, "•");
   return s.length > EXCERPT_MAX ? `${s.slice(0, EXCERPT_MAX - 1)}…` : s;
 }
 
@@ -116,10 +120,12 @@ function sanctionFor(level, until) {
   };
 }
 
-function warningFor(attempts, sanction) {
-  if (sanction) return `${ALERT} ${sanction.message}`;
-  const n = ((attempts - 1) % ATTEMPTS_PER_SANCTION) + 1;
-  return `${ALERT} Avertissement ${n}/${ATTEMPTS_PER_SANCTION}`;
+// refused : le contenu n'a pas été enregistré (« Contenu refusé ») ; sinon il l'a été, masqué.
+function warningFor(attempts, sanction, refused = false) {
+  const alert = refused ? ALERT_REFUSED : ALERT;
+  if (sanction) return `${alert} ${sanction.message}`;
+  const n = ((Math.max(attempts || 1, 1) - 1) % ATTEMPTS_PER_SANCTION) + 1;
+  return `${alert} Avertissement ${n}/${ATTEMPTS_PER_SANCTION}`;
 }
 
 async function notifyUser(userId, title, message) {
@@ -132,7 +138,7 @@ async function notifyUser(userId, title, message) {
 
 // Compte UNE tentative (appeler une seule fois par requête). Ne fait jamais échouer l'action en cours.
 // Renvoie { attempts, contactStrikes, sanction, warning } ou null.
-async function recordAttempt(userId, { source, fields = [], excerpt = "" } = {}, now = new Date()) {
+async function recordAttempt(userId, { source, fields = [], excerpt = "", refused = false } = {}, now = new Date()) {
   if (!userId) return null;
   try {
     const entry = { source, at: now, fields: fields.map(String), excerpt: safeExcerpt(excerpt) };
@@ -172,8 +178,8 @@ async function recordAttempt(userId, { source, fields = [], excerpt = "" } = {},
       }
     }
     invalidate(userId);
-    const warning = warningFor(attempts, sanction);
-    await notifyUser(userId, sanction ? "Compte restreint" : "Coordonnées masquées", warning);
+    const warning = warningFor(attempts, sanction, refused);
+    await notifyUser(userId, sanction ? "Compte restreint" : refused ? "Contenu refusé" : "Coordonnées masquées", warning);
     return { attempts, contactStrikes: strikes, sanction, warning };
   } catch (err) {
     console.error("compteur anti-fraude", err.message);
@@ -185,7 +191,7 @@ async function recordAttempt(userId, { source, fields = [], excerpt = "" } = {},
 function moderationPayload(result, { masked = false, refused = false, fields = [] } = {}) {
   return {
     masked, refused, fields,
-    warning: result?.warning || `${ALERT} Avertissement 1/${ATTEMPTS_PER_SANCTION}`,
+    warning: warningFor(result?.attempts || 1, result?.sanction || null, refused),
     attempts: result?.attempts ?? null,
     sanction: result?.sanction || null,
   };
@@ -193,16 +199,20 @@ function moderationPayload(result, { masked = false, refused = false, fields = [
 
 // Après validation d'une requête : `contact` = { masked, refused, excerpts } (validators/profile.js).
 // Compte une tentative s'il y a lieu et renvoie l'objet `moderation`, ou null.
-async function moderate(userId, contact, source) {
+// `errors` (erreurs de validation de la requête) : si la requête est refusée pour une autre raison
+// qu'un refus de coordonnées (ex. tarif invalide), rien n'est enregistré → rien n'est compté.
+async function moderate(userId, contact, source, errors = null) {
   if (!contact || (!contact.masked.length && !contact.refused.length)) return null;
+  if (errors && Object.keys(errors).length > 0 && !contact.refused.length) return null;
   const fields = [...new Set([...contact.masked, ...contact.refused])];
-  const result = await recordAttempt(userId, { source, fields, excerpt: contact.excerpts.join(" | ") });
+  const refused = contact.refused.length > 0;
+  const result = await recordAttempt(userId, { source, fields, excerpt: contact.excerpts.join(" | "), refused });
   return moderationPayload(result, { masked: contact.masked.length > 0, refused: contact.refused.length > 0, fields });
 }
 
 module.exports = {
   moderate,
-  ALERT, BANNED_MESSAGE, SOURCE_LABELS, ATTEMPTS_PER_SANCTION, RESTRICT_MS, BAN_LEVEL, STRIKE_ALERT, LOG_MAX,
+  ALERT, ALERT_REFUSED, BANNED_MESSAGE, SOURCE_LABELS, ATTEMPTS_PER_SANCTION, RESTRICT_MS, BAN_LEVEL, STRIKE_ALERT, LOG_MAX,
   recordAttempt, moderationPayload, restrictionOf, publicSanction, sanctionFor, warningFor, safeExcerpt, formatDate,
   loadStatus, getStatus, invalidate, clearCache,
 };

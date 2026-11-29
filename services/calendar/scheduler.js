@@ -79,11 +79,24 @@ async function remind(io, key, userId, payload, now, stats) {
 }
 const inWindow = (now, at) => now >= at && now - at < WINDOW_MS;
 
+// Alerte « en retard » : à l'échéance d'une tâche à heure fixe ; pour une tâche « dans la
+// journée », 30 min après la fin du dernier créneau du jour, ou à 20:00 sans créneau.
+const ALL_DAY_LATE = "20:00";
+function lateAlertAt(o, slotsToday, today) {
+  if (o.time) return new Date(o.dueAt);
+  if (!slotsToday.length) return t.instant(today, ALL_DAY_LATE);
+  const end = Math.max(...slotsToday.map((s) => t.toMin(s.end)));
+  return new Date(t.instant(today, t.fromMin(end)).getTime() + 30 * t.MIN_MS);
+}
+
 async function missionJobs(io, ctx, now, stats, morning) {
   const L = t.local(now);
   const today = L.date;
   const data = await view.loadWindow(ctx, today, t.addDays(today, 2));
-  const slotsToday = data.slots.filter((s) => s.date === today && occ.isWorking(s));
+  // Aucune alerte surprise : les rappels liés aux créneaux n'existent qu'une fois le planning
+  // confirmé par les deux parties ; ceux du salaire qu'une fois l'échéance fixée par la famille.
+  const planConfirmed = (data.calendar?.versions || []).length > 0;
+  const slotsToday = planConfirmed ? data.slots.filter((s) => s.date === today && s.status === "planned") : [];
   const tasksToday = data.taskOccs.filter((o) => o.date === today);
   const who = nameOf(ctx, "provider");
 
@@ -107,7 +120,7 @@ async function missionJobs(io, ctx, now, stats, morning) {
         }, now, stats);
       }
     }
-    if (inWindow(now, new Date(o.dueAt))) {
+    if (inWindow(now, lateAlertAt(o, slotsToday, today))) {
       await remind(io, `task:${o.taskId}:${today}:late`, ctx.providerId, {
         title: "Tâche en retard", category: "tasks", offerId: ctx.offerId, ref: o.taskId,
         message: `« ${o.title} » n'est pas encore terminée. Mettez à jour son statut quand c'est fait.`,
@@ -141,7 +154,7 @@ async function missionJobs(io, ctx, now, stats, morning) {
   }
 
   // Échéance du salaire : J-2 et J, à partir de 8:00 (famille).
-  if (L.minutes >= SALARY_MIN) {
+  if (L.minutes >= SALARY_MIN && data.calendar?.salary?.setAt) {
     for (const due of data.salaryDue.map((d) => d.date)) {
       const j = due === today ? "j" : due === t.addDays(today, 2) && data.schedule.frequency !== "session" ? "j2" : null;
       if (!j) continue;
@@ -262,4 +275,4 @@ function start(io, { intervalMs = INTERVAL_MS } = {}) {
 }
 function stop() { if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, tick, acquire, release, once, purgeChildSheets, OWNER, CHILD_RETENTION_DAYS };
+module.exports = { start, stop, tick, lateAlertAt, acquire, release, once, purgeChildSheets, OWNER, CHILD_RETENTION_DAYS };

@@ -34,6 +34,7 @@ function setup({ contract = {}, serviceType = "nanny" } = {}) {
     versions: [{ slots: [{ days: [1, 2, 3, 4, 5], start: "07:00", end: "17:00", subjects: [] }], effectiveFrom: "2026-11-02", proposedBy: "family", confirmedAt: new Date("2026-11-01") }],
   });
 }
+const setSalary = () => MissionCalendar.updateOne({ contractId: CONTRACT }, { $set: { salary: { frequency: "monthly", dayOfMonth: 2, weekday: null, setAt: new Date("2026-11-20") } } });
 const run = (iso) => scheduler.tick(io, new Date(iso), { force: true });
 const titles = (userId) => db.all(Notification).filter((n) => n.userId === userId).map((n) => n.title);
 
@@ -111,6 +112,7 @@ describe("Planificateur du calendrier", () => {
 
   test("échéance du salaire : J-2 et J à 8:00 ; rien si le versement est déclaré", async () => {
     setup();
+    setSalary();
     await run("2026-11-30T07:59:00Z");
     assert.ok(!titles(FAMILY).includes("Salaire à verser dans 2 jours"));
     await run("2026-11-30T08:00:00Z");
@@ -121,6 +123,7 @@ describe("Planificateur du calendrier", () => {
     assert.ok(titles(FAMILY).includes("Salaire à verser aujourd'hui"));
     assert.ok(!titles(PROVIDER).some((x) => x.startsWith("Salaire")));
     setup();
+    setSalary();
     db.seed(SalaryPayment, { contractId: CONTRACT, offerId: OFFER, dueDate: "2026-12-02", amount: 60000, method: "cash", paidOn: "2026-11-30", declaredAt: new Date(), status: "declared" });
     await run("2026-12-02T08:00:00Z");
     assert.ok(!titles(FAMILY).includes("Salaire à verser aujourd'hui"));
@@ -163,5 +166,67 @@ describe("Planificateur du calendrier", () => {
     db.seed(ChildSheet, { contractId: "64b0000000000000000000ff", offerId: OFFER, data: "v1.x.y.z", consentAt: new Date(), consentVersion: "2026-11" });
     const stats = await run("2026-12-02T12:00:00Z");
     assert.equal(stats.purged, 1, "mission disparue : supprimée");
+  });
+
+  test("pas d'échéance fixée par la famille : aucun rappel de salaire", async () => {
+    setup();
+    await run("2026-11-30T08:00:00Z");
+    await run("2026-12-02T08:00:00Z");
+    assert.ok(!db.all(Notification).some((n) => n.metadata.category === "salary"));
+  });
+
+  test("planning non confirmé (proposition seule) : ni récapitulatif de créneaux, ni créneau non pointé, ni résumé à remplir", async () => {
+    setup();
+    await MissionCalendar.updateOne({ contractId: CONTRACT }, { $set: { versions: [], pending: { slots: [{ days: [1, 2, 3, 4, 5], start: "07:00", end: "17:00", subjects: [] }], effectiveFrom: "2026-11-30", by: "family", at: new Date() } } });
+    db.seed(CheckIn, { contractId: CONTRACT, offerId: OFFER, date: "2026-12-02", slotStart: "07:00", slotEnd: "17:00", arrivedAt: new Date("2026-12-02T07:00:00Z") });
+    for (const iso of ["2026-12-02T06:30:00Z", "2026-12-02T07:15:00Z", "2026-12-02T17:30:00Z"]) await run(iso);
+    assert.deepEqual(db.all(Notification), []);
+  });
+
+  test("aucun calendrier pour la mission : rien n'est envoyé", async () => {
+    setup();
+    await MissionCalendar.deleteMany({});
+    for (const iso of ["2026-11-30T08:00:00Z", "2026-12-02T06:30:00Z", "2026-12-02T07:15:00Z", "2026-12-02T08:00:00Z", "2026-12-02T17:30:00Z"]) await run(iso);
+    assert.deepEqual(db.all(Notification), []);
+  });
+
+  test("planning non confirmé mais tâche créée : la tâche est rappelée (et seule au récapitulatif)", async () => {
+    setup();
+    await MissionCalendar.updateOne({ contractId: CONTRACT }, { $set: { versions: [] } });
+    db.seed(MissionTask, { contractId: CONTRACT, offerId: OFFER, title: "Goûter", date: "2026-12-02", time: "16:00", icon: "meal", reminder: "at", repeat: { kind: "none" } });
+    await run("2026-12-02T06:30:00Z");
+    await run("2026-12-02T16:00:00Z");
+    const msgs = db.all(Notification).map((n) => [n.title, n.message]);
+    assert.ok(msgs.some(([title, m]) => title === "Aujourd'hui" && m === "Aujourd'hui : 1 tâche."));
+    assert.ok(msgs.some(([title]) => title === "Rappel : Goûter"));
+    assert.ok(!msgs.some(([title]) => title === "Créneau non pointé"));
+  });
+
+  test("tâche « dans la journée » : en retard 30 min après le dernier créneau, ou à 20:00 sans créneau", async () => {
+    setup();
+    db.seed(MissionTask, [
+      { contractId: CONTRACT, offerId: OFFER, title: "Ranger la chambre", date: "2026-12-02", time: null, icon: "tidy", repeat: { kind: "none" } },
+      { contractId: CONTRACT, offerId: OFFER, title: "Lessive", date: "2026-12-05", time: null, icon: "task", repeat: { kind: "none" } }, // samedi
+    ]);
+    await run("2026-12-02T17:29:00Z");
+    assert.ok(!titles(PROVIDER).includes("Tâche en retard"));
+    await run("2026-12-02T17:30:00Z");
+    await run("2026-12-02T17:31:00Z");
+    assert.equal(titles(PROVIDER).filter((x) => x === "Tâche en retard").length, 1);
+    await run("2026-12-05T19:59:00Z");
+    assert.equal(titles(PROVIDER).filter((x) => x === "Tâche en retard").length, 1);
+    await run("2026-12-05T20:00:00Z");
+    assert.equal(titles(PROVIDER).filter((x) => x === "Tâche en retard").length, 2);
+    const task = { time: null, dueAt: new Date("2026-12-02T23:59:00Z") };
+    assert.equal(scheduler.lateAlertAt(task, [{ start: "08:00", end: "12:00" }, { start: "14:00", end: "18:15" }], "2026-12-02").toISOString(), "2026-12-02T18:45:00.000Z");
+    assert.equal(scheduler.lateAlertAt({ time: "10:00", dueAt: new Date("2026-12-02T10:30:00Z") }, [], "2026-12-02").toISOString(), "2026-12-02T10:30:00.000Z");
+  });
+
+  test("tâche « dans la journée » : pas d'alerte pendant les heures calmes de l'utilisateur", async () => {
+    setup();
+    db.seed(CalendarPreference, { userId: PROVIDER, muted: [], quietHours: { start: "19:00", end: "06:00" } });
+    db.seed(MissionTask, { contractId: CONTRACT, offerId: OFFER, title: "Lessive", date: "2026-12-05", time: null, icon: "task", repeat: { kind: "none" } });
+    await run("2026-12-05T20:00:00Z");
+    assert.ok(!titles(PROVIDER).includes("Tâche en retard"));
   });
 });

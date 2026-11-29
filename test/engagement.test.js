@@ -168,10 +168,26 @@ describe("Routes de fin de mission", () => {
     assert.equal(String(reports.mock.calls[0].arguments[0].against), PROVIDER_ID);
   });
 
-  test("pas de coordonnées dans les précisions", async () => {
+  test("précisions : numéro masqué (tentative comptée), email refusé", async () => {
+    const c = active();
+    mission(c);
+    const counter = mock.method(User, "findByIdAndUpdate", (id, u) => {
+      const doc = { _id: id, fraudAttempts: 1, contactStrikes: 1, sanctionLevel: 0 };
+      const q = { select: () => q, lean: async () => doc };
+      return q;
+    });
+    let res = await as("post", `/api/payments/${OFFER_ID}/contract/end`, FAMILY, { mode: "notice", reason: "other", comment: "Appelez-moi au 07 01 02 03 04 pour en parler" });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(c.termination.comment, "Appelez-moi au ••• pour en parler");
+    assert.equal(res.body.moderation.masked, true);
+    assert.equal(counter.mock.calls[0].arguments[1].$push.fraudLog.$each[0].source, "contract");
+    mock.restoreAll();
     mission(active());
-    const res = await as("post", `/api/payments/${OFFER_ID}/contract/end`, FAMILY, { mode: "notice", reason: "other", comment: "Appelez-moi au 07 01 02 03 04 pour en parler" });
+    mock.method(User, "findByIdAndUpdate", () => { const q = { select: () => q, lean: async () => ({ fraudAttempts: 2, contactStrikes: 2 }) }; return q; });
+    res = await as("post", `/api/payments/${OFFER_ID}/contract/end`, FAMILY, { mode: "notice", reason: "other", comment: "Écrivez-moi sur aya.k@gmail.com pour en parler" });
     assert.equal(res.status, 400);
+    assert.equal(res.body.moderation.refused, true);
+    assert.ok(res.body.moderation.warning.startsWith("⚠️ Contenu refusé."));
   });
 
   test("commun accord : réponse de l'autre partie, retrait par l'auteur", async () => {

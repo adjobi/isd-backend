@@ -73,7 +73,9 @@ function checkSplitContact({ data, stored, fields, errors, contact }) {
 // ---------- Lecteurs ----------
 const isStr = (v) => typeof v === "string";
 
-function readText(v, { field, min = 0, max, label, errors, contact, publicText = true, mask = true }) {
+// mask : true → numéro masqué, autre coordonnée refusée ; false → nom (refus, même un nom de
+// réseau seul) ; refuse: true → texte public affiché tel quel (avis) : toute coordonnée refusée.
+function readText(v, { field, min = 0, max, label, errors, contact, publicText = true, mask = true, refuse = false, message = CONTACT_MESSAGE }) {
   if (!isStr(v)) { errors[field] = `${label} invalide`; return undefined; }
   const s = v.trim().replace(/\s+/g, " ");
   if (s.length < min) { errors[field] = min === 1 ? `${label} est obligatoire` : `${label} : ${min} caractères minimum`; return undefined; }
@@ -88,7 +90,16 @@ function readText(v, { field, min = 0, max, label, errors, contact, publicText =
     }
     return s;
   }
-  return screenField(s, field, errors, contact);
+  if (refuse) {
+    const r = screenContact(s);
+    if (r.masked || r.refused) {
+      errors[field] = message;
+      if (contact) { if (!contact.refused.includes(field)) contact.refused.push(field); contact.excerpts.push(s); }
+      return undefined;
+    }
+    return s;
+  }
+  return screenField(s, field, errors, contact, message);
 }
 
 function readList(v, { field, label, errors, contact }) {
@@ -137,6 +148,8 @@ function readPhoto(v, errors) {
 
 // Textes publics d'un profil (contrôle des numéros répartis entre champs).
 const PUBLIC_PROFILE_FIELDS = ["bio", "city", "commune", "skills", "values", "subjects"];
+// Contrôle des numéros répartis : textes publics + prénom et nom (« zéro sept zéro neuf » + « dix… »).
+const SPLIT_PROFILE_FIELDS = ["firstName", "lastName", ...PUBLIC_PROFILE_FIELDS];
 
 const PROVIDER_ONLY = ["skills", "values", "pricingType", "pricingAmount", "availability", "photoPublic"];
 
@@ -200,6 +213,6 @@ const hasContactError = (errors) => Object.values(errors || {}).includes(CONTACT
 
 module.exports = {
   validateProfile, readText, readList, readName, readPhone, screenField, newContactReport, hasContactAttempt, checkSplitContact,
-  PUBLIC_PROFILE_FIELDS,
+  PUBLIC_PROFILE_FIELDS, SPLIT_PROFILE_FIELDS,
   containsContact, hasContactError, CONTACT_MESSAGE, PHOTO_MAX_BYTES,
 };

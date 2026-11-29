@@ -23,6 +23,8 @@ const WORD_DIGITS = {
 const HOMOGLYPHS = {
   а: "a", в: "b", е: "e", ё: "e", к: "k", м: "m", н: "h", о: "o", р: "p", с: "c", т: "t", у: "y", х: "x", і: "i", ј: "j", ѕ: "s", ԁ: "d", ԛ: "q", ԝ: "w",
   α: "a", β: "b", ε: "e", η: "n", ι: "i", κ: "k", ν: "v", ο: "o", ρ: "p", τ: "t", υ: "u", χ: "x", ω: "w",
+  // Lettres des langues ivoiriennes (dioula, baoulé) : « wɔɔrɔ » → « wooro », « nsiɛn » → « nsien ».
+  ɔ: "o", Ɔ: "o", ɛ: "e", Ɛ: "e", ɲ: "n", Ɲ: "n", ŋ: "n", Ŋ: "n",
 };
 
 // Valeur d'un chiffre Unicode : les blocs de chiffres font 10 caractères consécutifs commençant par 0.
@@ -143,6 +145,14 @@ function wordsToDigits(s) {
   return { text: out, longest };
 }
 
+// Chiffres romains et nombres en langues locales, seulement dans une suite numérique
+// (validators/numericSequence.js) : mode "strict" pour un texte, "fragment" pour la mémoire.
+const { expandNumericTokens: expandRaw } = require("./numericSequence");
+const expandNumeric = (s, mode) => expandRaw(s, {
+  mode, isNumWord, isRepeat: (w) => w in REPEAT, parseNumberWords,
+  isPhone: (digits) => ivorianNumbers(digits).length > 0,
+});
+
 // ---------- Regroupement des chiffres ----------
 // Texte réduit aux chiffres utiles : dates, heures et montants sont neutralisés (ils ne forment
 // jamais un numéro), symboles et emojis deviennent des espaces.
@@ -186,7 +196,7 @@ function digitGroups(t) {
 // jamais un numéro. Chaque groupe (séparé par « - », « / » ou « , ») doit être un montant
 // (multiple de 500 entre 500 et 2 000 000, sans 0 initial ; ou suivi d'une devise) ou une année.
 const CURRENCY_AFTER = /^\s*(?:f\s?cfa|cfa|francs?|f|k|mille)\b/;
-const isYear = (g) => /^(?:19|20)\d{2}$/.test(g);
+const isYear = (g) => /^(?:1[5-9]|20)\d{2}$/.test(g); // « Henri IV, 1589-1610 », « 2018-2020 »
 function isAmount(g) {
   if (!/^[1-9]\d{0,2}(?:[ .]\d{3})+$|^[1-9]\d{2,6}$/.test(g)) return false;
   const n = Number(g.replace(/[ .]/g, ""));
@@ -211,6 +221,11 @@ const isAllowed = (number, allowPhones) => allowPhones.some((p) => {
 });
 
 function hasPhoneNumber(s, allowPhones) {
+  const expanded = expandNumeric(s, "strict");
+  if (expanded !== s && hasPhoneNumberPlain(expanded, allowPhones)) return true;
+  return hasPhoneNumberPlain(s, allowPhones);
+}
+function hasPhoneNumberPlain(s, allowPhones) {
   const words = wordsToDigits(s).text;
   // Dans une suite qui contient déjà un chiffre : o → 0, i / l / | → 1.
   const variants = [s, words].map((v) => v.replace(/[0-9oil|]*\d[0-9oil|]*/g, (tok) => tok.replace(/o/g, "0").replace(/[il|]/g, "1")));
@@ -236,7 +251,7 @@ function hasPhoneNumber(s, allowPhones) {
 
 // Chiffres d'un message, pour la mémoire entre messages (numéro dicté en plusieurs fois).
 function messageDigits(text) {
-  const s = normalize(text);
+  const s = expandNumeric(normalize(text), "fragment");
   const words = wordsToDigits(s).text.replace(/[0-9oil|]*\d[0-9oil|]*/g, (tok) => tok.replace(/o/g, "0").replace(/[il|]/g, "1"));
   return digitGroups(digitText(words)).join("");
 }

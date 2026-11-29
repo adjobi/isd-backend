@@ -26,6 +26,7 @@ const identityLimiter = require("../middleware/rateLimit")({
 const PENDING = "Une vérification est déjà en cours.";
 const TOO_MANY = "Vous avez déjà envoyé 3 demandes en 24 h. Réessayez demain.";
 
+// Exempté de la modération des coordonnées (décision ISD) : pièce et selfie ne sont vus que par l'équipe ISD.
 router.post("/", auth, requireRole("nanny", "tutor"), identityLimiter, identityJson, async (req, res) => {
   try {
     const input = validateSubmission(req.body);

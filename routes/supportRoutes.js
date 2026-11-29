@@ -56,6 +56,7 @@ const serialize = (r) => ({
   reply: r.reply?.text ? { text: r.reply.text, at: r.reply.at } : null, createdAt: r.createdAt,
 });
 
+// Exempté de la modération des coordonnées (décision ISD) : la demande n'est lue que par l'équipe ISD.
 router.post("/", auth, async (req, res) => {
   try {
     const input = readRequest(req.body);

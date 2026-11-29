@@ -116,6 +116,7 @@ router.get("/reviews", async (req, res) => {
     const limit = Math.min(12, Math.max(1, parseInt(req.query.limit, 10) || 6));
     const data = await cached(`r:${service}:${limit}`, async () => {
       const filter = { status: "published", comment: { $nin: ["", null] } };
+      // (un ancien avis réduit à rien par le masquage est retiré de la liste plus bas)
       if (service) filter.serviceType = service;
       const [list, stats] = await Promise.all([
         MissionReview.find(filter).sort({ createdAt: -1 }).limit(limit)
@@ -128,9 +129,9 @@ router.get("/reviews", async (req, res) => {
       return {
         total: stats[0]?.n || 0,
         average: stats[0] ? Math.round(stats[0].avg * 10) / 10 : 0,
-        reviews: list.filter((r) => r.family && r.provider).map((r) => ({
+        reviews: list.filter((r) => r.family && r.provider && maskContacts(r.comment || "").trim()).map((r) => ({
           rating: r.rating,
-          comment: r.comment,
+          comment: maskContacts(r.comment || ""), // anciens avis : coordonnées jamais affichées
           serviceType: r.serviceType,
           family: shortName(r.family),
           provider: shortName(r.provider),

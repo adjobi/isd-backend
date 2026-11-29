@@ -5,6 +5,7 @@ const User = require("../models/User");
 const sanctions = require("../services/sanctions");
 const { readText, newContactReport, checkSplitContact } = require("../validators/profile");
 const { readAmount } = require("../validators/offer");
+const reviews = require("../services/reviews");
 const Notification = require("../models/Notification");
 const BookingReview = require("../models/BookingReview");
 const { maskName, toPlain } = require("../utils/names");
@@ -183,14 +184,18 @@ exports.getCompletedMissions = async (req, res) => {
 // ======================
 // PROVIDER ACTION (ACCEPT / REJECT)
 // ======================
+// Seul le prestataire de la réservation répond, et seulement à une demande en attente
+// (avant : n'importe quel compte pouvait donner n'importe quel statut à n'importe quelle réservation).
 exports.providerAction = async (req, res) => {
   try {
-    const { status } = req.body;
-    const booking = await Booking.findByIdAndUpdate(
-      req.params.id,
-      { status },
-      { new: true }
-    );
+    const { status } = req.body || {};
+    if (!["accepted", "rejected"].includes(status)) return res.status(400).json({ message: "Réponse invalide", errors: { status: "accepted ou rejected" } });
+    const booking = await Booking.findById(req.params.id);
+    if (!booking) return res.status(404).json({ message: "Réservation introuvable" });
+    if (String(booking.providerId) !== String(req.user.id)) return res.status(403).json({ message: "Vous n'êtes pas autorisé à modifier cette réservation" });
+    if (booking.status !== "pending") return res.status(409).json({ message: "Cette demande a déjà reçu une réponse." });
+    booking.status = status;
+    await booking.save();
     res.json(booking);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -206,6 +211,12 @@ exports.startService = async (req, res) => {
     const booking = await Booking.findById(req.params.id);
     if (!booking) {
       return res.status(404).json({ message: "Réservation introuvable" });
+    }
+    if (![String(booking.familyId), String(booking.providerId)].includes(String(req.user.id))) {
+      return res.status(403).json({ message: "Vous n'êtes pas autorisé à modifier cette réservation" });
+    }
+    if (!["accepted", "scheduled", "active"].includes(booking.status)) {
+      return res.status(409).json({ message: "Cette réservation ne peut pas commencer." });
     }
 
     booking.status = "active";
@@ -229,6 +240,12 @@ exports.completeService = async (req, res) => {
     const booking = await Booking.findById(req.params.id);
     if (!booking) {
       return res.status(404).json({ message: "Réservation introuvable" });
+    }
+    if (![String(booking.familyId), String(booking.providerId)].includes(String(req.user.id))) {
+      return res.status(403).json({ message: "Vous n'êtes pas autorisé à modifier cette réservation" });
+    }
+    if (!["accepted", "scheduled", "active", "completed"].includes(booking.status)) {
+      return res.status(409).json({ message: "Cette réservation ne peut pas être terminée." });
     }
 
     const now = new Date();
@@ -340,13 +357,6 @@ exports.hideBooking = async (req, res) => {
 // ======================
 exports.submitReview = async (req, res) => {
   try {
-    const { rating, comment } = req.body;
-    const ratingNum = Number(rating);
-
-    if (!ratingNum || ratingNum < 1 || ratingNum > 5) {
-      return res.status(400).json({ message: "La note doit être comprise entre 1 et 5" });
-    }
-
     const booking = await Booking.findById(req.params.id);
     if (!booking) {
       return res.status(404).json({ message: "Réservation introuvable" });
@@ -371,6 +381,17 @@ exports.submitReview = async (req, res) => {
     if ((isFamily && booking.familyReviewed) || (isProvider && booking.providerReviewed)) {
       return res.status(400).json({ message: "Vous avez déjà noté cette collaboration" });
     }
+
+    // Note et commentaire : même règle que les avis publics (coordonnée refusée, tentative comptée).
+    const contact = newContactReport();
+    const input = reviews.readReview(req.body, contact);
+    if (input.errors) {
+      const moderation = await sanctions.moderate(req.user.id, contact, "review", input.errors);
+      const message = input.errors.rating ? "La note doit être comprise entre 1 et 5" : Object.values(input.errors)[0];
+      return res.status(400).json({ message, errors: input.errors, ...(moderation ? { moderation } : {}) });
+    }
+    const ratingNum = input.rating;
+    const comment = input.comment;
 
     const toUserId = isFamily ? booking.providerId : booking.familyId;
     const fromRole = isFamily ? "family" : "provider";

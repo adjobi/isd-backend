@@ -5,7 +5,7 @@ const authMiddleware = require("../middleware/authMiddleware");
 const User = require("../models/User");
 const IdentityCheck = require("../models/IdentityCheck");
 const Report = require("../models/Report");
-const { validateProfile, checkSplitContact, PUBLIC_PROFILE_FIELDS } = require("../validators/profile");
+const { validateProfile, checkSplitContact, PUBLIC_PROFILE_FIELDS, SPLIT_PROFILE_FIELDS } = require("../validators/profile");
 const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
 const photoScan = require("../services/photoScan");
@@ -86,7 +86,7 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
     if (!current) return res.status(404).json({ message: "Compte introuvable" });
 
     // Numéro réparti entre plusieurs champs (ou avec les textes déjà enregistrés) : refus.
-    checkSplitContact({ data: updates, stored: current, fields: PUBLIC_PROFILE_FIELDS, errors, contact });
+    checkSplitContact({ data: updates, stored: current, fields: SPLIT_PROFILE_FIELDS, errors, contact });
 
     // Nouveau téléphone d'un compte fermé : refusé (message neutre).
     if (updates.phone && updates.phone !== current.phone && await blocklist.isBlocked({ phone: updates.phone })) {

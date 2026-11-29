@@ -31,7 +31,22 @@ const SOURCE_LABELS = {
   register: "inscription",
   photo: "photo de profil",
   booking: "demande de réservation",
+  review: "avis public",
+  contract: "précisions de fin de mission",
+  replacement: "demande de remplacement",
 };
+
+// ---------- Champs soumis à la règle (décision ISD du 29/11/2026) ----------
+// Tout texte saisi par un utilisateur et lu par un AUTRE utilisateur (ou public) passe par la même
+// règle : numéro masqué (ou refus si un déguisement subsiste), email / lien / réseau / pseudo
+// refusé, une tentative comptée par requête, l'alerte et l'échelle de sanctions ci-dessous.
+//   profil (prénom, nom, ville, commune, présentation, compétences, valeurs, matières, photo),
+//   inscription (refus seulement : pas encore de compte à sanctionner), offre (tous ses textes),
+//   candidature (message), chat, réservation (description, ville), avis (refus : texte public),
+//   précisions de fin de mission, raison d'un remplacement.
+// EXEMPTÉS (vus seulement par l'équipe ISD) : demandes au support, pièce d'identité et selfie,
+// identifiant de transaction Mobile Money, textes de l'Espace ISD, mesures d'audience (/visit).
+// Les autres routes d'écriture ne prennent aucun texte libre (refus, retrait, annulation, dates…).
 
 const formatDate = (d) => new Intl.DateTimeFormat("fr-FR", { dateStyle: "long", timeStyle: "short", timeZone: "Africa/Abidjan" }).format(new Date(d));
 

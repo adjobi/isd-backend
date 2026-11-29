@@ -72,7 +72,7 @@ exports.register = async (req, res) => {
       cleanSubjects = readList(subjects, { field: "subjects", label: "Matières", errors, contact });
     }
     // Numéro réparti entre ville, commune et matières : refus.
-    checkSplitContact({ data: { city: cleanCity, commune: cleanCommune || undefined, subjects: cleanSubjects }, stored: null, fields: ["city", "commune", "subjects"], errors, contact });
+    checkSplitContact({ data: { firstName: cleanFirst, lastName: cleanLast, city: cleanCity, commune: cleanCommune || undefined, subjects: cleanSubjects }, stored: null, fields: ["firstName", "lastName", "city", "commune", "subjects"], errors, contact });
 
     if (Object.keys(errors).length > 0) {
       return res.status(400).json({

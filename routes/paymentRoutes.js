@@ -17,7 +17,9 @@ const payment = require("../services/payment");
 const cinetpay = require("../services/cinetpay");
 const engagement = require("../services/engagement");
 const reviews = require("../services/reviews");
-const { containsChatContact } = require("../validators/contact");
+const { maskForDisplay } = require("../validators/contact");
+const { screenField, newContactReport, CONTACT_MESSAGE } = require("../validators/profile");
+const sanctions = require("../services/sanctions");
 
 const OPERATORS = ["wave", "orange", "mtn", "moov"];
 const MAX_DECLARATIONS = 5;
@@ -157,6 +159,7 @@ router.get("/:offerId", auth, async (req, res) => {
 router.post("/:offerId/declare", auth, async (req, res) => {
   try {
     const operator = req.body?.operator;
+    // Exempté de la modération (décision ISD) : l'identifiant de transaction n'est vu que par l'équipe ISD.
     const ref = typeof req.body?.transactionRef === "string" ? req.body.transactionRef.trim().toUpperCase() : "";
     const errors = {};
     if (!OPERATORS.includes(operator)) errors.operator = "Choisissez l'opérateur utilisé";
@@ -293,7 +296,8 @@ const handleConcurrency = (res, err) => {
 };
 
 // Avis de la famille sur la mission (visible aussi par le prestataire).
-const serializeReview = (r) => (r ? { rating: r.rating, comment: r.comment, status: r.status, createdAt: r.createdAt, updatedAt: r.updatedAt } : null);
+// Anciens avis : coordonnées jamais montrées (texte retiré s'il en contient une autre qu'un numéro).
+const serializeReview = (r) => (r ? { rating: r.rating, comment: maskForDisplay(r.comment || ""), status: r.status, createdAt: r.createdAt, updatedAt: r.updatedAt } : null);
 async function reviewState(contract) {
   const opensAt = reviews.reviewOpensAt(contract);
   // Engagements pas encore confirmés : aucun avis possible, rien à chercher.
@@ -320,8 +324,12 @@ router.put("/:offerId/review", auth, restricted, async (req, res) => {
     if (!reviews.canReview(contract)) {
       return res.status(409).json({ message: `Vous pourrez donner votre avis après ${reviews.REVIEW_AFTER_DAYS} jours de mission.` });
     }
-    const input = reviews.readReview(req.body);
-    if (input.errors) return res.status(400).json({ message: Object.values(input.errors)[0], errors: input.errors });
+    const contact = newContactReport();
+    const input = reviews.readReview(req.body, contact);
+    if (input.errors) {
+      const moderation = await sanctions.moderate(req.user.id, contact, "review", input.errors);
+      return res.status(400).json({ message: Object.values(input.errors)[0], errors: input.errors, ...(moderation ? { moderation } : {}) });
+    }
     const existing = await MissionReview.findOne({ contractId: contract._id });
     if (existing?.status === "hidden") {
       return res.status(409).json({ message: "Cet avis a été retiré par l'équipe ISD. Contactez-nous pour en parler." });
@@ -382,12 +390,22 @@ router.post("/:offerId/contract/accept", auth, async (req, res) => {
 // Fin de mission : d'un commun accord (date proposée), avec préavis, ou immédiate pour faute grave.
 router.post("/:offerId/contract/end", auth, async (req, res) => {
   try {
-    const comment = typeof req.body?.comment === "string" ? req.body.comment : "";
-    if (containsChatContact(comment)) return res.status(400).json({ message: "Pas de coordonnées dans les précisions", errors: { comment: "Pas de coordonnées" } });
     const { invoice, role, contract } = await loadContract(req, res);
     if (!contract) return undefined;
+    // Précisions (vues par l'autre partie) : numéro masqué, autre coordonnée refusée, tentative comptée.
+    const body = { ...(req.body || {}) };
+    const contact = newContactReport();
+    if (typeof body.comment === "string" && body.comment.trim()) {
+      const errors = {};
+      const value = screenField(body.comment.trim().replace(/\s+/g, " "), "comment", errors, contact);
+      if (errors.comment) {
+        const moderation = await sanctions.moderate(req.user.id, contact, "contract", errors);
+        return res.status(400).json({ message: CONTACT_MESSAGE, errors, ...(moderation ? { moderation } : {}) });
+      }
+      body.comment = value;
+    }
     const now = new Date();
-    const r = engagement.planEnd(contract, role, req.body || {}, now);
+    const r = engagement.planEnd(contract, role, body, now);
     if (r.error) return contractError(res, r);
 
     contract.termination = r.termination;
@@ -417,7 +435,8 @@ router.post("/:offerId/contract/end", auth, async (req, res) => {
       await chat.notify(other, "Préavis de fin de mission", `${who} met fin à la mission avec ${noticeLabel(r.termination.noticeDays)} : dernier jour le ${day}.`, invoice.offerId);
       await tellChat(io, invoice, `${who} met fin à la mission en respectant le préavis convenu de ${r.termination.noticeDays} jour${r.termination.noticeDays > 1 ? "s" : ""}. La mission se termine le ${day} (motif : ${label}).`, { kind: "end_notice" });
     }
-    return res.status(201).json({ contract: serializeContract(contract, invoice, now) });
+    const moderation = await sanctions.moderate(req.user.id, contact, "contract");
+    return res.status(201).json({ contract: serializeContract(contract, invoice, now), ...(moderation ? { moderation } : {}) });
   } catch (err) {
     return handleConcurrency(res, err);
   }
@@ -482,11 +501,19 @@ router.post("/:offerId/replacement", auth, async (req, res) => {
   try {
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().replace(/\s+/g, " ") : "";
     if (reason.length < 10 || reason.length > 300) return res.status(400).json({ message: "Expliquez la raison en 10 à 300 caractères", errors: { reason: "10 à 300 caractères" } });
-    if (containsChatContact(reason)) return res.status(400).json({ message: "Pas de coordonnées dans la raison", errors: { reason: "Pas de coordonnées" } });
 
     const { invoice, role } = await loadInvoice(req, res);
     if (!invoice) return undefined;
     if (role !== "family") return res.status(403).json({ message: "Seule la famille peut demander un remplacement." });
+    // Raison (non conservée, jamais montrée) : même règle que partout — numéro masqué, autre
+    // coordonnée refusée, tentative comptée.
+    const contact = newContactReport();
+    const reasonErrors = {};
+    screenField(reason, "reason", reasonErrors, contact);
+    if (reasonErrors.reason) {
+      const moderation = await sanctions.moderate(req.user.id, contact, "replacement", reasonErrors);
+      return res.status(400).json({ message: CONTACT_MESSAGE, errors: reasonErrors, ...(moderation ? { moderation } : {}) });
+    }
     if (invoice.status !== "paid") return res.status(409).json({ message: "La garantie s'applique après le paiement de la facture." });
     if (invoice.guaranteeUsedAt) return res.status(409).json({ message: "La garantie a déjà été utilisée pour cette mission." });
     const contract = await Contract.findOne({ offerId: invoice.offerId });
@@ -524,7 +551,8 @@ router.post("/:offerId/replacement", auth, async (req, res) => {
       chat.emitSession(io, session);
     }
     if (!alreadyEnding) await chat.notify(invoice.provider, "Fin de mission", "La famille a demandé un remplacement au titre de la garantie ISD. D'autres offres vous attendent.", invoice.offerId);
-    return res.status(201).json({ message: "Votre offre est republiée. La prochaine mise en relation est offerte.", replacementOfferId: replacement._id });
+    const moderation = await sanctions.moderate(req.user.id, contact, "replacement");
+    return res.status(201).json({ message: "Votre offre est republiée. La prochaine mise en relation est offerte.", replacementOfferId: replacement._id, ...(moderation ? { moderation } : {}) });
   } catch (err) {
     if (err?.name === "VersionError") return res.status(409).json({ message: "La facture vient d'être modifiée. Réessayez." });
     return serverError(res, err);

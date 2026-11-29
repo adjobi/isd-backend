@@ -3,6 +3,7 @@ const express = require("express");
 const mongoose = require("mongoose");
 const router = express.Router();
 const auth = require("../middleware/authMiddleware");
+const restricted = require("../middleware/restriction");
 const Invoice = require("../models/Invoice");
 const Contract = require("../models/Contract");
 const Offer = require("../models/Offer");
@@ -44,6 +45,7 @@ async function loadInvoice(req, res) {
     }
   }
   const role = payment.invoiceRole(invoice, req.user.id);
+  if (invoice && role) invoice = await payment.refreshInvoice(invoice, req.app.get("io"));
   if (!invoice || !role) {
     res.status(404).json({ message: "Facture introuvable. Elle est créée quand la date de début est convenue dans le chat." });
     return {};
@@ -80,7 +82,11 @@ router.get("/mine", auth, async (req, res) => {
   try {
     const me = req.user.id;
     const invoices = await Invoice.find({ $or: [{ family: me }, { provider: me }] }).sort({ createdAt: -1 }).limit(50).lean();
-    const list = await Promise.all(invoices.map(async (inv) => {
+    const list = await Promise.all(invoices.map(async (raw) => {
+      // Facture à payer : recalculée si le salaire convenu a changé (filet de sécurité).
+      const inv = raw.status === "pending" && typeof Invoice.hydrate === "function"
+        ? (await payment.refreshInvoice(Invoice.hydrate(raw), req.app.get("io"))).toObject()
+        : raw;
       const role = payment.invoiceRole(inv, me);
       const [offer, other, contract] = await Promise.all([
         Offer.findById(inv.offerId).select("description serviceType city agreedPrice duration").lean(),
@@ -305,7 +311,7 @@ router.get("/:offerId/contract", auth, async (req, res) => {
 });
 
 // Donner (ou corriger) son avis : famille uniquement, après une semaine de mission ou à sa fin.
-router.put("/:offerId/review", auth, async (req, res) => {
+router.put("/:offerId/review", auth, restricted, async (req, res) => {
   try {
     const { role, contract } = await loadContract(req, res);
     if (!contract) return undefined;

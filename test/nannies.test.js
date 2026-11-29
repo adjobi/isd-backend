@@ -96,9 +96,14 @@ describe("Noms des prestataires avant paiement (initiale)", () => {
     const Booking = require("../models/Booking");
     const ctrl = require("../controllers/bookingController");
     let fields;
-    mock.method(Booking, "find", () => ({
-      populate(path, f) { fields = f; return Promise.resolve([{ toObject: () => ({ _id: "b1", providerId: { firstName: "Aya", lastName: "Kouassi" } }) }]); },
-    }));
+    const rows = [{ toObject: () => ({ _id: "b1", providerId: { firstName: "Aya", lastName: "Kouassi" } }) }];
+    mock.method(Booking, "find", () => {
+      const c = {
+        populate(path, f) { if (path === "providerId") fields = f; return c; },
+        then: (res, rej) => Promise.resolve(rows).then(res, rej),
+      };
+      return c;
+    });
     let body;
     await ctrl.getFamilyBookings({ user: { id: "64b000000000000000000001" } }, { json: (b) => { body = b; }, status() { return this; } });
     for (const forbidden of ["phone", "email", "password"]) assert.ok(!fields.split(/\s+/).includes(forbidden), forbidden);

@@ -1,4 +1,6 @@
+const mongoose = require("mongoose");
 const Booking = require("../models/Booking");
+const Offer = require("../models/Offer");
 const Notification = require("../models/Notification");
 const BookingReview = require("../models/BookingReview");
 const { maskName, toPlain } = require("../utils/names");
@@ -6,8 +8,21 @@ const { maskName, toPlain } = require("../utils/names");
 // Autre partie d'une réservation : profil public seulement (jamais téléphone, email ni mot de passe),
 // nom réduit à l'initiale (pas de facture ISD réglée sur une réservation).
 const PUBLIC_USER = "firstName lastName photo role city commune availability rating isVerified";
+// Réservation issue d'une offre conclue : le salaire est TOUJOURS celui de l'accord
+// (offer.agreedPrice / agreedUnit), jamais un prix envoyé par l'app.
+const OFFER_PRICE_FIELDS = "agreedPrice agreedUnit family acceptedProvider";
+function withAgreedPrice(o) {
+  const offer = o?.offerId;
+  if (!offer || typeof offer !== "object" || !("agreedPrice" in offer)) return o;
+  const out = { ...o, offerId: offer._id };
+  if (offer.agreedPrice) {
+    out.price = offer.agreedPrice;
+    out.pricingType = offer.agreedUnit || o.pricingType;
+  }
+  return out;
+}
 const maskBooking = (b, field) => {
-  const o = toPlain(b);
+  const o = withAgreedPrice(toPlain(b));
   return o && o[field] && typeof o[field] === "object" ? { ...o, [field]: maskName(o[field]) } : o;
 };
 
@@ -40,7 +55,19 @@ exports.createBooking = async (req, res) => {
   try {
     const io = req.app.get("io");
     const onlineUsers = req.app.get("onlineUsers");
-    const { providerId, type, description, city, price } = req.body;
+    const { providerId, type, description, city, offerId } = req.body;
+    let { price, pricingType } = req.body;
+    let linkedOffer = null;
+    if (offerId !== undefined && offerId !== null && offerId !== "") {
+      if (!mongoose.isValidObjectId(offerId)) return res.status(400).json({ message: "Offre invalide" });
+      const offer = await Offer.findById(offerId).select(OFFER_PRICE_FIELDS).lean();
+      if (!offer || String(offer.family) !== String(req.user.id)) return res.status(404).json({ message: "Offre introuvable" });
+      linkedOffer = offer._id;
+      if (offer.agreedPrice) {
+        price = offer.agreedPrice;
+        pricingType = offer.agreedUnit || pricingType;
+      }
+    }
     const booking = await Booking.create({
       familyId: req.user.id,
       providerId,
@@ -48,6 +75,8 @@ exports.createBooking = async (req, res) => {
       description,
       city,
       price,
+      ...(pricingType ? { pricingType } : {}),
+      ...(linkedOffer ? { offerId: linkedOffer } : {}),
       status: "pending",
     });
     const providerSocket = onlineUsers.get(providerId);
@@ -75,7 +104,7 @@ exports.getFamilyBookings = async (req, res) => {
     const bookings = await Booking.find({
       familyId: req.user.id,
       familyHidden: { $ne: true },
-    }).populate("providerId", PUBLIC_USER);
+    }).populate("providerId", PUBLIC_USER).populate("offerId", OFFER_PRICE_FIELDS);
     res.json(bookings.map((b) => maskBooking(b, "providerId")));
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -91,7 +120,7 @@ exports.getProviderBookings = async (req, res) => {
     const bookings = await Booking.find({
       providerId: req.user.id,
       providerHidden: { $ne: true },
-    }).populate("familyId", PUBLIC_USER);
+    }).populate("familyId", PUBLIC_USER).populate("offerId", OFFER_PRICE_FIELDS);
     res.json(bookings.map((b) => maskBooking(b, "familyId")));
   } catch (error) {
     res.status(500).json({ message: error.message });

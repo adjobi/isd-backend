@@ -43,7 +43,8 @@ describe("Vitrine publique", () => {
     mock.method(User, "find", () => q([{ ...PROVIDER, bio: "Appelez-moi au 07 01 02 03 04 ou sur WhatsApp" }]));
     mock.method(User, "countDocuments", async () => 1);
     const res = await request(app).get("/api/public/providers");
-    assert.equal(res.body.providers[0].bio, "");
+    // Coordonnées masquées à l'affichage (anciennes données), le reste du texte reste lisible.
+    assert.equal(res.body.providers[0].bio, "Appelez-moi au ••• ou sur •••");
   });
 
   test("filtre de commune échappé, limite plafonnée", async () => {

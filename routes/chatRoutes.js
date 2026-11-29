@@ -10,7 +10,8 @@ const Offer = require("../models/Offer");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
 const { containsChatContact, messageDigits, phoneAcrossMessages, hasContactIntent } = require("../validators/contact");
-const { recordContactStrike } = require("../services/moderation");
+const sanctions = require("../services/sanctions");
+const restricted = require("../middleware/restriction");
 const { maskName } = require("../utils/names");
 const { encrypt } = require("../utils/crypto");
 const chat = require("../services/chat");
@@ -220,7 +221,7 @@ router.get(["/sessions/:sessionId", "/:offerId"], auth, async (req, res) => {
 // ================================
 // ENVOYER UN MESSAGE
 // ================================
-router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, chatLimiter, async (req, res) => {
+router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restricted, chatLimiter, async (req, res) => {
   try {
     const raw = req.body?.text;
     if (typeof raw !== "string" || !raw.trim()) return res.status(400).json({ message: "Message vide" });
@@ -269,7 +270,8 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, chatL
       }
       session.lastMessageAt = new Date();
       await session.save();
-      await recordContactStrike(req.user.id, "chat");
+      // Compteur anti-fraude unifié : 1 tentative par message bloqué (extrait masqué).
+      const attempt = await sanctions.recordAttempt(req.user.id, { source: "chat", fields: ["text"], excerpt: text });
       created.forEach((m) => chat.emitMessage(io, m, session));
       if (session.status === "closed") chat.emitSession(io, session);
       return res.status(200).json({
@@ -278,6 +280,7 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, chatL
         closed: session.status === "closed",
         messages: created.map(chat.publicMessage),
         session: chat.publicSession(session),
+        moderation: sanctions.moderationPayload(attempt, { masked: false, refused: true, fields: ["text"] }),
       });
     }
 
@@ -362,7 +365,7 @@ const ensureAgreement = (session, res) => {
   return true;
 };
 
-router.post(["/sessions/:sessionId/start-date", "/:offerId/start-date"], auth, async (req, res) => {
+router.post(["/sessions/:sessionId/start-date", "/:offerId/start-date"], auth, restricted, async (req, res) => {
   try {
     const d = readStartDate(req.body?.date);
     if (d.error) return res.status(400).json({ message: d.error, errors: { date: d.error } });
@@ -394,7 +397,7 @@ router.post(["/sessions/:sessionId/start-date", "/:offerId/start-date"], auth, a
   }
 });
 
-router.post(["/sessions/:sessionId/start-date/respond", "/:offerId/start-date/respond"], auth, async (req, res) => {
+router.post(["/sessions/:sessionId/start-date/respond", "/:offerId/start-date/respond"], auth, restricted, async (req, res) => {
   try {
     const { accept } = req.body || {};
     if (typeof accept !== "boolean") return res.status(400).json({ message: "Réponse invalide" });

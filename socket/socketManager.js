@@ -6,6 +6,7 @@ const mongoose = require("mongoose");
 const { ChatSession } = require("../models/Chat");
 const Offer = require("../models/Offer");
 const { participantRole, otherRole, room, idOf } = require("../services/chat");
+const sanctions = require("../services/sanctions");
 
 const onlineUsers = new Map(); // userId -> socket.id (dernière connexion)
 const isProviderRole = (role) => role === "nanny" || role === "tutor";
@@ -29,17 +30,21 @@ async function resolveSession(payload, user) {
 }
 
 function initSocket(io) {
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
+    let decoded;
     try {
       const token = socket.handshake.auth?.token;
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      socket.data.userId = String(decoded.id);
-      socket.data.role = decoded.role;
-      socket.data.chats = new Map(); // sessionId -> { role, offerId }
-      return next();
+      decoded = jwt.verify(token, process.env.JWT_SECRET);
     } catch {
       return next(new Error("Authentification requise"));
     }
+    // Compte fermé (banni) : pas de temps réel non plus.
+    const status = await sanctions.getStatus(decoded.id);
+    if (status?.bannedAt) return next(new Error(sanctions.BANNED_MESSAGE));
+    socket.data.userId = String(decoded.id);
+    socket.data.role = decoded.role;
+    socket.data.chats = new Map(); // sessionId -> { role, offerId }
+    return next();
   });
 
   // Identifiant reçu du client → discussion déjà rejointe par ce socket (sessionId ou ancien offerId).

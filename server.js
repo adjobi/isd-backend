@@ -136,4 +136,7 @@ server.listen(PORT, () => {
   // Les tests ne chargent jamais server.js (test/helpers.js monte les routes seules) ;
   // scheduleRetention ne fait de toute façon rien si NODE_ENV=test.
   require("./services/identity").scheduleRetention();
+  // Lecture locale des photos de profil (tesseract.js, données embarquées) : préchargée pour
+  // que la première photo n'attende pas l'initialisation.
+  if (process.env.NODE_ENV !== "test") require("./services/photoScan").warmUp();
 });

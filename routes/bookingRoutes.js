@@ -2,8 +2,9 @@ const express = require("express");
 const router = express.Router();
 const bookingController = require("../controllers/bookingController");
 const authMiddleware = require("../middleware/authMiddleware");
+const restricted = require("../middleware/restriction");
 // CREATE
-router.post("/", authMiddleware, bookingController.createBooking);
+router.post("/", authMiddleware, restricted, bookingController.createBooking);
 // FAMILY
 router.get("/family", authMiddleware, bookingController.getFamilyBookings);
 // PROVIDER
@@ -20,5 +21,5 @@ router.put("/:id/cancel", authMiddleware, bookingController.cancelBooking);
 // RETIRER DE L'HISTORIQUE (par profil, n'affecte pas l'autre partie)
 router.put("/:id/hide", authMiddleware, bookingController.hideBooking);
 // NOTER LA COLLABORATION (après une mission terminée)
-router.post("/:id/review", authMiddleware, bookingController.submitReview);
+router.post("/:id/review", authMiddleware, restricted, bookingController.submitReview);
 module.exports = router;

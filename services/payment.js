@@ -61,6 +61,39 @@ async function ensureInvoice(session, io) {
   return invoice;
 }
 
+// Filet de sécurité « prix convenu » : une facture encore à payer (pending, aucun paiement déclaré ni
+// paiement en ligne en cours) dont le salaire ou l'unité diffère de l'accord de l'offre est recalculée
+// avec le même barème (computeFee inchangé). Jamais une facture submitted / paid / waived / rejected.
+// Renvoie la facture (mise à jour ou non) ; une erreur ne bloque jamais la lecture.
+const refreshable = (invoice) => invoice?.status === "pending"
+  && !invoice.declaration?.transactionRef && !invoice.gateway?.transactionId && !(invoice.declarationCount > 0);
+
+async function refreshInvoice(invoice, io) {
+  if (!refreshable(invoice)) return invoice;
+  try {
+    const offer = await Offer.findById(invoice.offerId).select("agreedPrice agreedUnit duration feeWaived").lean();
+    if (!offer?.agreedPrice || offer.feeWaived) return invoice;
+    const b = invoice.breakdown || {};
+    const pricing = await getPricing();
+    const fee = computeFee({ agreedPrice: offer.agreedPrice, unit: offer.agreedUnit || b.unit || "month", duration: offer.duration, waived: false }, pricing);
+    if (fee.agreedPrice === b.agreedPrice && fee.unit === b.unit) return invoice;
+    const { amount, ...breakdown } = fee;
+    invoice.breakdown = breakdown;
+    invoice.amount = amount;
+    await invoice.save(); // concurrence optimiste : une déclaration simultanée l'emporte (VersionError)
+    const session = await agreementSession(invoice).catch(() => null);
+    if (session) {
+      const msg = await chat.systemMessage(session,
+        `🧾 Facture ISD mise à jour : ${formatFCFA(amount)} (salaire convenu : ${chat.priceLabel(fee.agreedPrice, fee.unit)}, référence ${invoice.reference}).`,
+        { type: "invoice", meta: { kind: "invoice_updated", amount, reference: invoice.reference } });
+      chat.emitMessage(io, msg, session);
+    }
+  } catch (err) {
+    console.error("mise à jour de la facture", err.message);
+  }
+  return invoice;
+}
+
 // Termes du récapitulatif (figés au paiement) ; le préavis est choisi ensuite par les deux parties.
 async function buildTerms(invoice, offer) {
   const [family, provider] = await Promise.all([
@@ -158,4 +191,4 @@ const invoiceRole = (invoice, userId) => {
   return null;
 };
 
-module.exports = { agreementSession, ensureInvoice, ensureContract, markPaid, buildTerms, invoiceRole, newReference, formatFCFA };
+module.exports = { agreementSession, ensureInvoice, refreshInvoice, ensureContract, markPaid, buildTerms, invoiceRole, newReference, formatFCFA };

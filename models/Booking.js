@@ -49,7 +49,7 @@ const bookingSchema = new mongoose.Schema(
     },
     pricingType: {
       type: String,
-      enum: ["hour", "session", "month"],
+      enum: ["hour", "day", "session", "month"],
     },
     // ======================
     // STATUS WORKFLOW

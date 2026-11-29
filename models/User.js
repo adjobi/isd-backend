@@ -64,6 +64,24 @@ const userSchema = new mongoose.Schema(
     // Tentatives de partage de coordonnées refusées (chat, candidature, offre, profil) : jamais renvoyé
     // à l'utilisateur ; tous les 5, un signalement est créé pour l'équipe ISD (services/moderation.js).
     contactStrikes: { type: Number, default: 0, select: false },
+
+    // ======================
+    // ANTI-FRAUDE (services/sanctions.js) : compteur unifié de tentatives de partage de coordonnées
+    // (chat, profil, offre, candidature, photo). Toutes les 3 tentatives : sanction suivante.
+    // ======================
+    fraudAttempts: { type: Number, default: 0 },
+    sanctionLevel: { type: Number, default: 0 },          // 1 et 2 : restreint 72 h ; 3+ : restreint sans fin (banPending)
+    restrictedUntil: { type: Date, default: null },
+    banPending: { type: Boolean, default: false },        // en attente de la décision de l'équipe ISD
+    bannedAt: { type: Date, default: null },              // compte fermé : connexion et jetons refusés
+    // Historique des tentatives (extraits MASQUÉS), 50 dernières : réservé à l'équipe ISD.
+    fraudLog: {
+      type: [new mongoose.Schema({
+        source: String, at: Date, fields: [String], excerpt: String,
+      }, { _id: false })],
+      default: [],
+      select: false,
+    },
   },
   { timestamps: true }
 );

@@ -95,26 +95,41 @@ describe("PUT /api/auth/profile", () => {
     assert.match(huge.body.message, /volumineuses/);
   });
 
-  test("refuse les coordonnées dans les textes publics (400)", async () => {
+  test("masque les coordonnées dans les textes publics, enregistre le reste et compte 1 tentative", async () => {
     const { fn } = mockUpdate();
     const cases = [
-      { bio: "Appelez-moi au 07 12 34 56 78" },
-      { bio: "Écrivez à aya.k@gmail.com" },
-      { bio: "Retrouvez-moi sur WhatsApp" },
-      { bio: "Mon profil : www.aya-nounou.ci" },
-      { bio: "Insta @aya_nounou" },
-      { skills: ["Cuisine", "facebook aya"] },
+      [{ bio: "Appelez-moi au 07 12 34 56 78" }, "bio", "Appelez-moi au •••"],
+      [{ bio: "Écrivez à aya.k@gmail.com" }, "bio", "Écrivez à •••"],
+      [{ bio: "Retrouvez-moi sur WhatsApp" }, "bio", "Retrouvez-moi sur •••"],
+      [{ bio: "Mon profil : www.aya-nounou.ci" }, "bio", "Mon profil : •••"],
+      [{ bio: "Insta @aya_nounou" }, "bio", "••• •••"],
+      [{ skills: ["Cuisine", "facebook aya"] }, "skills", ["Cuisine", "••• aya"]],
     ];
-    for (const body of cases) {
+    for (const [body, field, expected] of cases) {
+      fn.mock.resetCalls();
+      const res = await put(NANNY, body);
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.deepEqual(res.body.user[field], expected);
+      assert.equal(res.body.moderation.masked, true);
+      assert.deepEqual(res.body.moderation.fields, [field]);
+      // 1re écriture : le compteur ; 2e : le profil masqué
+      const [strike, save] = fn.mock.calls.map((c) => c.arguments[1]);
+      assert.deepEqual(strike.$inc, { fraudAttempts: 1, contactStrikes: 1 });
+      assert.deepEqual(save.$set[field], expected);
+    }
+  });
+
+  test("coordonnées déguisées (non localisables) et nom avec coordonnées : refus 400", async () => {
+    const { fn } = mockUpdate();
+    for (const body of [{ bio: "Mon numéro : 07a12b34c56d78" }, { firstName: "Aya whatsapp" }, { skills: ["w h a t s a p p"] }]) {
+      fn.mock.resetCalls();
       const res = await put(NANNY, body);
       assert.equal(res.status, 400, JSON.stringify(body));
       assert.match(JSON.stringify(res.body.errors), /coordonnées/);
-    }
-    // Rien n'est enregistré dans le profil : seul le compteur de tentatives est incrémenté.
-    assert.equal(fn.mock.callCount(), cases.length);
-    for (const c of fn.mock.calls) {
-      assert.deepEqual(c.arguments[1], { $inc: { contactStrikes: 1 } });
-      assert.equal(String(c.arguments[0]), ID);
+      assert.equal(res.body.moderation.refused, true);
+      // Seul le compteur de tentatives est écrit, jamais le profil.
+      assert.equal(fn.mock.callCount(), 1);
+      assert.ok(fn.mock.calls[0].arguments[1].$inc);
     }
   });
 

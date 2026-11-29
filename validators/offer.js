@@ -1,5 +1,8 @@
 // Validation des offres et des montants de négociation.
-const { containsContact } = require("./profile");
+// Coordonnées dans les textes (description, ville, matières, message de candidature) : masquées
+// (« ••• »), ou refusées si un déguisement subsiste ; voir validators/profile.js (screenField).
+const { screenField, newContactReport } = require("./profile");
+const { onlyMasks } = require("./contact");
 
 const PRICE_MIN = 500;
 const PRICE_MAX = 2000000;
@@ -22,21 +25,25 @@ function readAmount(v) {
   return { value: v };
 }
 
-// Message facultatif joint à une candidature.
+// Message facultatif joint à une candidature. { value, contact } ou { error, contact }.
 function readMessage(v) {
-  if (v === undefined || v === null || v === "") return { value: "" };
-  if (!isStr(v)) return { error: "Message invalide" };
+  const contact = newContactReport();
+  if (v === undefined || v === null || v === "") return { value: "", contact };
+  if (!isStr(v)) return { error: "Message invalide", contact };
   const s = clean(v);
-  if (s.length > MESSAGE_MAX) return { error: `${MESSAGE_MAX} caractères maximum` };
-  if (containsContact(s)) return { error: CONTACT_MESSAGE };
-  return { value: s };
+  if (s.length > MESSAGE_MAX) return { error: `${MESSAGE_MAX} caractères maximum`, contact };
+  const errors = {};
+  const value = screenField(s, "message", errors, contact, CONTACT_MESSAGE);
+  if (value === undefined) return { error: CONTACT_MESSAGE, contact };
+  return { value, contact };
 }
 
 // Création (partial=false) ou modification (partial=true) d'une offre.
 function validateOffer(body, { partial = false, serviceType: currentType } = {}) {
   const errors = {};
   const data = {};
-  if (!body || typeof body !== "object" || Array.isArray(body)) return { data, errors: { body: "Requête invalide" } };
+  const contact = newContactReport();
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { data, errors: { body: "Requête invalide" }, contact };
   const has = (k) => body[k] !== undefined && body[k] !== null;
 
   if (!partial) {
@@ -51,8 +58,10 @@ function validateOffer(body, { partial = false, serviceType: currentType } = {})
       const d = clean(body.description);
       if (d.length < DESCRIPTION_MIN) errors.description = `${DESCRIPTION_MIN} caractères minimum`;
       else if (d.length > DESCRIPTION_MAX) errors.description = `${DESCRIPTION_MAX} caractères maximum`;
-      else if (containsContact(d)) errors.description = CONTACT_MESSAGE;
-      else data.description = d;
+      else {
+        const value = screenField(d, "description", errors, contact, CONTACT_MESSAGE);
+        if (value !== undefined) data.description = value;
+      }
     }
   }
   if (!partial || has("duration")) {
@@ -61,8 +70,10 @@ function validateOffer(body, { partial = false, serviceType: currentType } = {})
   }
   if (!partial || has("city")) {
     if (!isStr(body.city) || clean(body.city).length < 2 || clean(body.city).length > 60) errors.city = "Indiquez la ville de la mission";
-    else if (containsContact(body.city)) errors.city = CONTACT_MESSAGE;
-    else data.city = clean(body.city);
+    else {
+      const value = screenField(clean(body.city), "city", errors, contact, CONTACT_MESSAGE);
+      if (value !== undefined) data.city = value;
+    }
   }
   if (has("price")) {
     if (body.price === 0) data.price = 0;
@@ -79,11 +90,19 @@ function validateOffer(body, { partial = false, serviceType: currentType } = {})
       const items = [...new Set(v.map(clean).filter(Boolean))];
       if (type !== "tutor" && items.length) errors.subjects = "Les matières concernent les répétiteurs";
       else if (items.length > 12 || items.some((s) => s.length > 40)) errors.subjects = "Matières invalides";
-      else data.subjects = items;
+      else {
+        const out = [];
+        for (const item of items) {
+          const value = screenField(item, "subjects", errors, contact, CONTACT_MESSAGE);
+          if (value === undefined) break;
+          if (!onlyMasks(value)) out.push(value);
+        }
+        if (!errors.subjects) data.subjects = [...new Set(out)];
+      }
     }
   } else if (!partial) data.subjects = [];
 
-  return { data, errors };
+  return { data, errors, contact };
 }
 
 // La validation a-t-elle refusé des coordonnées ? (compteur de tentatives, services/moderation.js)

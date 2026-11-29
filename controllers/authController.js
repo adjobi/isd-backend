@@ -3,6 +3,9 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const throttle = require("../services/loginThrottle");
 const twoFactor = require("../services/twoFactor");
+const sanctions = require("../services/sanctions");
+const blocklist = require("../services/blocklist");
+const { readText, readList, newContactReport, containsContact, CONTACT_MESSAGE } = require("../validators/profile");
 
 // Durée des sessions : 7 jours pour l'app, 12 h pour l'Espace ISD (droits d'administration).
 const SESSION = "7d";
@@ -29,6 +32,7 @@ exports.register = async (req, res) => {
       pricingType,
       pricingAmount,
       subjects,
+      commune,
     } = req.body;
 
     // ===== Validation détaillée par champ =====
@@ -49,11 +53,32 @@ exports.register = async (req, res) => {
     if (!phone || !phone.trim()) errors.phone = "Le téléphone est obligatoire";
     if (!city || !city.trim()) errors.city = "La ville est obligatoire";
 
+    // Coordonnées : nom et prénom refusés ; ville, commune et matières masquées (« ••• »),
+    // ou refusées si un déguisement subsiste. La tentative est comptée une fois le compte créé.
+    const contact = newContactReport();
+    if (!errors.firstName && containsContact(firstName)) errors.firstName = CONTACT_MESSAGE;
+    if (!errors.lastName && containsContact(lastName)) errors.lastName = CONTACT_MESSAGE;
+    let cleanCity;
+    let cleanCommune = "";
+    let cleanSubjects = [];
+    if (!errors.city) cleanCity = readText(city, { field: "city", min: 2, max: 60, label: "La ville", errors, contact });
+    if (commune !== undefined && commune !== null && commune !== "") {
+      cleanCommune = readText(commune, { field: "commune", min: 0, max: 60, label: "La commune", errors, contact });
+    }
+    if (role === "tutor" && subjects !== undefined && subjects !== null) {
+      cleanSubjects = readList(subjects, { field: "subjects", label: "Matières", errors, contact });
+    }
+
     if (Object.keys(errors).length > 0) {
       return res.status(400).json({
         message: "Merci de corriger les champs en surbrillance",
         errors,
       });
+    }
+
+    // Téléphone ou email d'un compte fermé (liste d'interdiction, valeurs normalisées).
+    if (await blocklist.isBlocked({ phone, email })) {
+      return res.status(403).json({ code: "blocked_identity", message: blocklist.BLOCKED_MESSAGE });
     }
 
     const normalizedEmail = email.toLowerCase().trim();
@@ -75,11 +100,13 @@ exports.register = async (req, res) => {
       password: hashed,
       role,
       phone,
-      city,
+      city: cleanCity,
+      commune: cleanCommune || "",
       ...(role !== "family" && { serviceType, pricingType, pricingAmount }),
-      ...(role === "tutor" && { subjects: subjects || [] }),
+      ...(role === "tutor" && { subjects: cleanSubjects || [] }),
       isProfileCompleted: false,
     });
+    const moderation = await sanctions.moderate(user._id, contact, "register");
 
     const token = jwt.sign(
       { id: user._id, role: user.role },
@@ -98,6 +125,7 @@ exports.register = async (req, res) => {
         role: user.role,
         phone: user.phone,
         city: user.city,
+        commune: user.commune,
         serviceType: user.serviceType,
         pricingType: user.pricingType,
         pricingAmount: user.pricingAmount,
@@ -105,7 +133,9 @@ exports.register = async (req, res) => {
         availability: user.availability,
         isProfileCompleted: user.isProfileCompleted,
         isAdmin: !!user.isAdmin,
+        ...sanctions.publicSanction(moderation ? { fraudAttempts: moderation.attempts || 1 } : user),
       },
+      ...(moderation ? { moderation } : {}),
     });
 
   } catch (err) {
@@ -155,6 +185,11 @@ exports.login = async (req, res) => {
     }
     throttle.success(normalizedEmail);
 
+    // Compte fermé par l'équipe ISD (mot de passe correct : on peut le dire).
+    if (user.bannedAt) {
+      return res.status(403).json({ code: "banned", message: sanctions.BANNED_MESSAGE });
+    }
+
     // Le profil et les droits ne sont indiqués qu'après un mot de passe correct.
     // Connexion « Équipe ISD » : n'importe quel profil, mais administrateur obligatoire.
     const teamLogin = role === "team";
@@ -166,6 +201,7 @@ exports.login = async (req, res) => {
     }
     if (role && !teamLogin && user.role !== role) {
       return res.status(403).json({
+        code: "wrong_role",
         message: `Ce compte est un compte "${user.role}". Veuillez vous connecter depuis le bon profil.`,
         errors: { role: `Ce compte est un compte "${user.role}"` },
       });
@@ -222,6 +258,7 @@ function session(user, { team = false, mfa = false } = {}) {
       isProfileCompleted: user.isProfileCompleted,
       isAdmin: !!user.isAdmin,
       twoFactorEnabled: !!user.twoFactorEnabled,
+      ...sanctions.publicSanction(user),
     },
   };
 }
@@ -255,6 +292,7 @@ exports.loginTwoFactor = async (req, res) => {
     throttle.success(user.email);
 
     const full = await User.findById(user._id);
+    if (full?.bannedAt) return res.status(403).json({ code: "banned", message: sanctions.BANNED_MESSAGE });
     const out = session(full, { team: challenge.team, mfa: true });
     if (via === "recovery") {
       const left = (user.twoFactor.recoveryCodes || []).length - 1;

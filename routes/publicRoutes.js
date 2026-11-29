@@ -8,7 +8,7 @@ const User = require("../models/User");
 const MissionReview = require("../models/MissionReview");
 const { shortName } = require("../services/reviews");
 const { getPricing, launchActive } = require("../services/pricing");
-const { containsChatContact } = require("../validators/contact");
+const { containsChatContact, maskContacts, onlyMasks } = require("../validators/contact");
 const { recordVisit } = require("../services/audience");
 const { contactInfo } = require("./supportRoutes");
 
@@ -45,9 +45,9 @@ function publicProfile(u) {
     firstName: clean(u.firstName).split(" ")[0],
     initial: clean(u.lastName).charAt(0).toUpperCase(),
     serviceType: u.serviceType || (u.role === "tutor" ? "tutor" : "nanny"),
-    commune: clean(u.commune),
-    city: clean(u.city),
-    subjects: (u.subjects || []).slice(0, 4),
+    commune: maskContacts(clean(u.commune)),
+    city: maskContacts(clean(u.city)),
+    subjects: (u.subjects || []).map(maskContacts).filter((s) => !onlyMasks(s)).slice(0, 4),
     skills: (u.skills || []).filter((s) => !containsChatContact(s)).slice(0, 4),
     pricingType: u.pricingType || null,
     pricingAmount: Number(u.pricingAmount) || null,
@@ -56,7 +56,7 @@ function publicProfile(u) {
     reviewCount: Number(u.reviewCount) || 0,
     available: (u.availability || "available") === "available",
     verified: !!u.isVerified,
-    bio: excerpt(u.bio),
+    bio: excerpt(maskContacts(u.bio || "")),
     since: u.createdAt,
   };
 }

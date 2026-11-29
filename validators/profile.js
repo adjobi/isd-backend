@@ -15,37 +15,69 @@ const PRICING_BY_ROLE = {
 const AVAILABILITY = ["available", "busy", "away", "holiday"];
 
 // ---------- Coordonnées cachées dans du texte libre ----------
-// Les coordonnées ne sont communiquées qu'après paiement : on refuse téléphone, email, liens
-// et réseaux sociaux dans les textes publics, avec le même détecteur que le chat
-// (validators/contact.js), qui déjoue les déguisements (Unicode, épellation, nombres en lettres…).
-const { containsChatContact } = require("./contact");
+// Les coordonnées ne sont communiquées qu'après paiement. Dans les textes publics, chaque coordonnée
+// localisable est MASQUÉE (« ••• ») et le reste est enregistré ; un déguisement qui subsiste après
+// masquage fait refuser le champ. Même détecteur que le chat (validators/contact.js).
+// Prénom / nom : toujours refusés (pas de masquage). Chaque cas est noté dans `contact`
+// ({ masked, refused, excerpts }) : l'appelant compte UNE tentative par requête (services/sanctions.js).
+const { containsChatContact, screenContact, onlyMasks } = require("./contact");
 const containsContact = (text) => containsChatContact(text);
 const CONTACT_MESSAGE = "Pas de téléphone, email, lien ni réseau social ici : vos coordonnées sont partagées après paiement de la facture ISD.";
+
+const newContactReport = () => ({ masked: [], refused: [], excerpts: [] });
+const hasContactAttempt = (c) => !!c && (c.masked.length > 0 || c.refused.length > 0);
+
+// Texte public : masqué, ou refusé (undefined + erreur) si un déguisement subsiste.
+function screenField(value, field, errors, contact, message = CONTACT_MESSAGE) {
+  const r = screenContact(value);
+  if (!r.masked && !r.refused) return value;
+  if (contact) contact.excerpts.push(value);
+  if (r.refused) {
+    errors[field] = message;
+    if (contact && !contact.refused.includes(field)) contact.refused.push(field);
+    return undefined;
+  }
+  if (contact && !contact.masked.includes(field)) contact.masked.push(field);
+  return r.value;
+}
 
 // ---------- Lecteurs ----------
 const isStr = (v) => typeof v === "string";
 
-function readText(v, { field, min = 0, max, label, errors, publicText = true }) {
+function readText(v, { field, min = 0, max, label, errors, contact, publicText = true, mask = true }) {
   if (!isStr(v)) { errors[field] = `${label} invalide`; return undefined; }
   const s = v.trim().replace(/\s+/g, " ");
   if (s.length < min) { errors[field] = min === 1 ? `${label} est obligatoire` : `${label} : ${min} caractères minimum`; return undefined; }
   if (s.length > max) { errors[field] = `${label} : ${max} caractères maximum`; return undefined; }
-  if (publicText && containsContact(s)) { errors[field] = CONTACT_MESSAGE; return undefined; }
-  return s;
+  if (!publicText) return s;
+  if (!mask) {
+    if (containsContact(s)) {
+      errors[field] = CONTACT_MESSAGE;
+      if (contact) { contact.refused.push(field); contact.excerpts.push(s); }
+      return undefined;
+    }
+    return s;
+  }
+  return screenField(s, field, errors, contact);
 }
 
-function readList(v, { field, label, errors }) {
+function readList(v, { field, label, errors, contact }) {
   if (!Array.isArray(v) || !v.every(isStr)) { errors[field] = `${label} invalide`; return undefined; }
   const items = [...new Set(v.map((s) => s.trim().replace(/\s+/g, " ")).filter(Boolean))];
   if (items.length > LIST_MAX_ITEMS) { errors[field] = `${LIST_MAX_ITEMS} éléments maximum`; return undefined; }
   if (items.some((s) => s.length > ITEM_MAX)) { errors[field] = `Chaque élément : ${ITEM_MAX} caractères maximum`; return undefined; }
-  if (items.some(containsContact)) { errors[field] = CONTACT_MESSAGE; return undefined; }
-  return items;
+  const out = [];
+  for (const item of items) {
+    const value = screenField(item, field, errors, contact);
+    if (value === undefined) return undefined;
+    if (!onlyMasks(value)) out.push(value); // élément réduit à « ••• » : retiré
+  }
+  return [...new Set(out)];
 }
 
 const NAME_RE = /^[\p{L}][\p{L}' .-]*$/u;
-function readName(v, field, label, errors) {
-  const s = readText(v, { field, min: 1, max: 50, label, errors });
+function readName(v, field, label, errors, contact) {
+  const s = readText(v, { field, min: 1, max: 50, label, errors, contact, mask: false });
   if (s !== undefined && !NAME_RE.test(s)) { errors[field] = `${label} : lettres uniquement`; return undefined; }
   return s;
 }
@@ -78,31 +110,32 @@ const PROVIDER_ONLY = ["skills", "values", "pricingType", "pricingAmount", "avai
 function validateProfile(body, role) {
   const errors = {};
   const updates = {};
+  const contact = newContactReport();
   const has = (k) => body && Object.prototype.hasOwnProperty.call(body, k) && body[k] !== undefined;
   const isProvider = role === "nanny" || role === "tutor";
 
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return { updates, errors: { body: "Requête invalide" } };
+    return { updates, errors: { body: "Requête invalide" }, contact };
   }
 
   // Champs réservés à un autre rôle : refus explicite plutôt qu'ignorés en silence.
   for (const k of PROVIDER_ONLY) if (!isProvider && has(k)) errors[k] = "Champ non modifiable pour ce profil";
   if (role !== "tutor" && has("subjects")) errors.subjects = "Champ non modifiable pour ce profil";
 
-  if (has("firstName")) updates.firstName = readName(body.firstName, "firstName", "Le prénom", errors);
-  if (has("lastName")) updates.lastName = readName(body.lastName, "lastName", "Le nom", errors);
+  if (has("firstName")) updates.firstName = readName(body.firstName, "firstName", "Le prénom", errors, contact);
+  if (has("lastName")) updates.lastName = readName(body.lastName, "lastName", "Le nom", errors, contact);
   if (has("phone")) updates.phone = readPhone(body.phone, errors);
-  if (has("city")) updates.city = readText(body.city, { field: "city", min: 2, max: 60, label: "La ville", errors });
-  if (has("commune")) updates.commune = readText(body.commune, { field: "commune", min: 0, max: 60, label: "La commune", errors });
-  if (has("bio")) updates.bio = readText(body.bio, { field: "bio", min: 0, max: BIO_MAX, label: "La présentation", errors });
+  if (has("city")) updates.city = readText(body.city, { field: "city", min: 2, max: 60, label: "La ville", errors, contact });
+  if (has("commune")) updates.commune = readText(body.commune, { field: "commune", min: 0, max: 60, label: "La commune", errors, contact });
+  if (has("bio")) updates.bio = readText(body.bio, { field: "bio", min: 0, max: BIO_MAX, label: "La présentation", errors, contact });
   if (has("photo")) {
     updates.photo = readPhoto(body.photo, errors);
     if (updates.photo !== undefined) updates.photoUpdatedAt = updates.photo ? new Date() : null;
   }
 
   if (isProvider) {
-    if (has("skills")) updates.skills = readList(body.skills, { field: "skills", label: "Compétences", errors });
-    if (has("values")) updates.values = readList(body.values, { field: "values", label: "Valeurs", errors });
+    if (has("skills")) updates.skills = readList(body.skills, { field: "skills", label: "Compétences", errors, contact });
+    if (has("values")) updates.values = readList(body.values, { field: "values", label: "Valeurs", errors, contact });
     if (has("photoPublic")) {
       if (typeof body.photoPublic === "boolean") updates.photoPublic = body.photoPublic;
       else errors.photoPublic = "Valeur invalide";
@@ -122,14 +155,17 @@ function validateProfile(body, role) {
     }
   }
   if (role === "tutor" && has("subjects")) {
-    updates.subjects = readList(body.subjects, { field: "subjects", label: "Matières", errors });
+    updates.subjects = readList(body.subjects, { field: "subjects", label: "Matières", errors, contact });
     if (updates.subjects && updates.subjects.length === 0) errors.subjects = "Indiquez au moins une matière";
   }
 
   for (const k of Object.keys(updates)) if (updates[k] === undefined) delete updates[k];
-  return { updates, errors };
+  return { updates, errors, contact };
 }
 
 const hasContactError = (errors) => Object.values(errors || {}).includes(CONTACT_MESSAGE);
 
-module.exports = { validateProfile, containsContact, hasContactError, CONTACT_MESSAGE, PHOTO_MAX_BYTES };
+module.exports = {
+  validateProfile, readText, readList, readName, screenField, newContactReport, hasContactAttempt,
+  containsContact, hasContactError, CONTACT_MESSAGE, PHOTO_MAX_BYTES,
+};

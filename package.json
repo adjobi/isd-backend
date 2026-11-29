@@ -11,17 +11,23 @@
     "reset-2fa": "node scripts/reset-2fa.js",
     "purge-identity": "node scripts/purge-identity.js",
     "migrate-chat-sessions": "node scripts/migrate-chat-sessions.js",
-    "create-team-account": "node scripts/create-team-account.js"
+    "create-team-account": "node scripts/create-team-account.js",
+    "scan-existing-photos": "node scripts/scan-existing-photos.js"
   },
   "dependencies": {
+    "@tesseract.js-data/eng": "^1.0.0",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "dotenv": "^16.6.1",
     "express": "^4.22.3",
+    "jpeg-js": "^0.4.4",
     "jsonwebtoken": "^9.0.3",
+    "jsqr": "^1.4.0",
     "mongoose": "^8.24.0",
+    "pngjs": "^7.0.0",
     "qrcode": "^1.5.4",
-    "socket.io": "^4.8.3"
+    "socket.io": "^4.8.3",
+    "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
     "nodemon": "^3.1.4",

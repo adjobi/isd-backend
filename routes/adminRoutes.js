@@ -31,6 +31,8 @@ const chat = require("../services/chat");
 const payment = require("../services/payment");
 const { getPricing, validatePricing, launchActive } = require("../services/pricing");
 const stats = require("../services/stats");
+const sanctions = require("../services/sanctions");
+const blocklist = require("../services/blocklist");
 
 const STATUSES = ["submitted", "pending", "paid", "rejected", "waived"];
 
@@ -186,6 +188,12 @@ router.put("/settings/pricing", async (req, res) => {
 // ================================
 // SIGNALEMENTS (fins de mission pour faute grave)
 // ================================
+const SYSTEM_REPORT_LABELS = {
+  contact_strikes: "Tentatives répétées de partage de coordonnées",
+  ban_review: "Bannissement à confirmer : tentatives répétées de partage de coordonnées",
+  photo_review: "Photo de profil à vérifier (lecture automatique impossible)",
+};
+
 router.get("/reports", async (req, res) => {
   try {
     const status = req.query.status === "handled" ? "handled" : "open";
@@ -193,7 +201,7 @@ router.get("/reports", async (req, res) => {
       .populate("by", "firstName lastName phone role").populate("against", "firstName lastName phone role")
       .populate("offerId", "description city serviceType").populate("handledBy", "firstName lastName").lean();
     const open = await Report.countDocuments({ status: "open" });
-    return res.json({ status, open, reports: reports.map((r) => ({ ...r, kind: r.kind || "mission", reasonLabel: REASON_LABELS[r.reason] || (r.reason === "contact_strikes" ? "Tentatives répétées de partage de coordonnées" : r.reason) })) });
+    return res.json({ status, open, reports: reports.map((r) => ({ ...r, kind: r.kind || "mission", reasonLabel: REASON_LABELS[r.reason] || SYSTEM_REPORT_LABELS[r.reason] || r.reason })) });
   } catch (err) {
     return serverError(res, err);
   }
@@ -447,6 +455,135 @@ router.post("/identity/:checkId/reject", (req, res) => {
   if (hasForeignContact(reason)) return res.status(400).json({ message: CONTACT_REFUSED, errors: { reason: "Retirez les coordonnées" } });
   return decideIdentity(req, res, "rejected", reason).catch((err) => serverError(res, err));
 });
+
+// ================================
+// SANCTIONS ANTI-FRAUDE (tentatives de partage de coordonnées, services/sanctions.js)
+// ================================
+router.param("userId", (req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: "Identifiant invalide" });
+  return next();
+});
+
+const SANCTION_FIELDS = "firstName lastName role phone email isAdmin fraudAttempts sanctionLevel restrictedUntil banPending bannedAt +fraudLog";
+const SANCTION_FILTERS = {
+  ban_pending: () => ({ banPending: true, bannedAt: null }),
+  restricted: (now) => ({ restrictedUntil: { $gt: now }, banPending: { $ne: true }, bannedAt: null }),
+  banned: () => ({ bannedAt: { $ne: null } }),
+  active: (now) => ({ $or: [{ banPending: true }, { restrictedUntil: { $gt: now } }, { bannedAt: { $ne: null } }] }),
+  all: () => ({ fraudAttempts: { $gt: 0 } }),
+};
+
+function sanctionState(u, now = new Date()) {
+  if (u.bannedAt) return "banned";
+  if (u.banPending) return "ban_pending";
+  if (u.restrictedUntil && new Date(u.restrictedUntil) > now) return "restricted";
+  return "none";
+}
+
+function serializeSanctioned(u, now = new Date()) {
+  const { fraudLog, isAdmin, ...rest } = u;
+  return {
+    ...rest,
+    fraudAttempts: u.fraudAttempts || 0,
+    sanctionLevel: u.sanctionLevel || 0,
+    restrictedUntil: u.restrictedUntil || null,
+    banPending: !!u.banPending,
+    bannedAt: u.bannedAt || null,
+    state: sanctionState(u, now),
+    // Extraits déjà masqués à l'enregistrement ; masqués à nouveau par sécurité.
+    attempts: (fraudLog || []).slice().reverse().map((a) => ({
+      source: a.source, sourceLabel: sanctions.SOURCE_LABELS[a.source] || a.source, at: a.at, fields: a.fields || [],
+      excerpt: sanctions.safeExcerpt(a.excerpt),
+    })),
+  };
+}
+
+router.get("/sanctions", async (req, res) => {
+  try {
+    const status = Object.keys(SANCTION_FILTERS).includes(req.query.status) ? req.query.status : "active";
+    const now = new Date();
+    const users = await User.find(SANCTION_FILTERS[status](now)).select(SANCTION_FIELDS).sort({ updatedAt: -1 }).limit(100).lean();
+    const counts = Object.fromEntries(await Promise.all(["ban_pending", "restricted", "banned"].map(async (k) => [k, await User.countDocuments(SANCTION_FILTERS[k](now))])));
+    return res.json({ status, counts, users: users.map((u) => serializeSanctioned(u, now)) });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+function readNote(body) {
+  const note = typeof body?.note === "string" ? body.note.trim().replace(/\s+/g, " ") : "";
+  if (note.length > 500) return { error: "500 caractères maximum" };
+  if (note && hasForeignContact(note)) return { error: CONTACT_REFUSED };
+  return { note };
+}
+
+// Signalement « bannissement à confirmer » encore ouvert : traité par la décision.
+async function closeBanReview(req, userId, note) {
+  try {
+    await Report.updateMany(
+      { kind: "ban_review", against: userId, status: "open" },
+      { $set: { status: "handled", handledBy: req.user.id, handledAt: new Date(), note } },
+    );
+  } catch (err) {
+    console.error("signalement ban_review", err.message);
+  }
+}
+
+async function sanctionAction(req, res, action) {
+  const n = readNote(req.body);
+  if (n.error) return res.status(400).json({ message: n.error, errors: { note: n.error } });
+  if (String(req.params.userId) === String(req.user.id)) return res.status(403).json({ message: "Vous ne pouvez pas décider pour votre propre compte." });
+  const user = await User.findById(req.params.userId).select(SANCTION_FIELDS);
+  if (!user) return res.status(404).json({ message: "Compte introuvable" });
+  const now = new Date();
+  const state = sanctionState(user, now);
+  if (action === "ban") {
+    if (user.isAdmin) return res.status(403).json({ message: "Un compte de l'équipe ISD ne peut pas être fermé ici." });
+    if (state === "banned") return res.status(409).json({ message: "Ce compte est déjà fermé." });
+    user.bannedAt = now;
+    user.banPending = false;
+    await user.save();
+    await blocklist.add(user, req.user.id);
+    await closeBanReview(req, user._id, n.note || "Bannissement confirmé");
+    await audit(req, "user_banned", { userId: String(user._id), fraudAttempts: user.fraudAttempts, note: n.note });
+  } else if (action === "lift") {
+    if (state === "banned") return res.status(409).json({ message: "Ce compte est fermé : utilisez « Débannir »." });
+    if (state === "none") return res.status(409).json({ message: "Ce compte n'est pas restreint." });
+    user.banPending = false;
+    user.restrictedUntil = null;
+    await user.save();
+    await closeBanReview(req, user._id, n.note || "Restriction levée");
+    await audit(req, "restriction_lifted", { userId: String(user._id), fraudAttempts: user.fraudAttempts, note: n.note });
+  } else {
+    if (state !== "banned") return res.status(409).json({ message: "Ce compte n'est pas fermé." });
+    user.bannedAt = null;
+    user.banPending = false;
+    user.restrictedUntil = null;
+    await user.save();
+    await blocklist.remove(user);
+    await audit(req, "user_unbanned", { userId: String(user._id), note: n.note });
+  }
+  sanctions.invalidate(user._id);
+  // Restriction levée ou compte rétabli : l'utilisateur est prévenu en temps réel et par notification.
+  if (action !== "ban") {
+    const io = req.app.get("io");
+    if (io) io.to(`user:${user._id}`).emit("user:safety", { restrictedUntil: null, banPending: false, bannedAt: null });
+    await Notification.create({
+      userId: user._id, type: "system_alert",
+      title: action === "lift" ? "Restriction levée" : "Compte rétabli",
+      message: action === "lift"
+        ? "L'équipe ISD a levé la restriction de votre compte. Rappel : les coordonnées s'échangent uniquement après le paiement de la facture ISD."
+        : "L'équipe ISD a rétabli votre compte. Rappel : les coordonnées s'échangent uniquement après le paiement de la facture ISD.",
+      metadata: { kind: "safety" },
+    }).catch((err) => console.error("notification sanction", err.message));
+  }
+  const MESSAGES = { ban: "Compte fermé", lift: "Restriction levée", unban: "Compte rétabli" };
+  return res.json({ message: MESSAGES[action], user: serializeSanctioned(user.toObject(), now) });
+}
+
+router.post("/sanctions/:userId/ban", (req, res) => sanctionAction(req, res, "ban").catch((err) => serverError(res, err)));
+router.post("/sanctions/:userId/lift", (req, res) => sanctionAction(req, res, "lift").catch((err) => serverError(res, err)));
+router.post("/sanctions/:userId/unban", (req, res) => sanctionAction(req, res, "unban").catch((err) => serverError(res, err)));
 
 // ================================
 // JOURNAL DES ACTIONS (100 dernières)

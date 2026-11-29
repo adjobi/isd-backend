@@ -91,11 +91,23 @@ describe("Étapes d'une candidature (services/applications)", () => {
 describe("Création d'offre", () => {
   afterEach(() => mock.restoreAll());
 
-  test("refuse les coordonnées dans la description (400)", async () => {
-    const create = mock.method(Offer, "create", async (d) => d);
+  test("coordonnées dans la description : masquées, offre créée, tentative signalée", async () => {
+    const create = mock.method(Offer, "create", async (d) => ({ _id: OFFER_ID, ...d }));
+    mock.method(User, "findByIdAndUpdate", () => ({ select() { return this; }, lean: async () => ({ fraudAttempts: 1, contactStrikes: 1 }) }));
     const res = await as("post", "/api/offers", FAMILY, { serviceType: "nanny", description: "Appelez-nous au 07 12 34 56 78 pour la garde", duration: "long", city: "Abidjan" });
+    assert.equal(res.status, 201);
+    assert.equal(create.mock.calls[0].arguments[0].description, "Appelez-nous au ••• pour la garde");
+    assert.deepEqual(res.body.moderation.fields, ["description"]);
+    assert.equal(res.body.moderation.masked, true);
+  });
+
+  test("coordonnées déguisées dans la description (non localisables) : refus 400", async () => {
+    const create = mock.method(Offer, "create", async (d) => d);
+    mock.method(User, "findByIdAndUpdate", () => ({ select() { return this; }, lean: async () => ({ fraudAttempts: 1, contactStrikes: 1 }) }));
+    const res = await as("post", "/api/offers", FAMILY, { serviceType: "nanny", description: "Garde d'enfants, écrivez 07a12b34c56d78 merci", duration: "long", city: "Abidjan" });
     assert.equal(res.status, 400);
     assert.ok(res.body.errors.description);
+    assert.equal(res.body.moderation.refused, true);
     assert.equal(create.mock.callCount(), 0);
   });
 
@@ -192,7 +204,7 @@ describe("Candidater", () => {
     mock.restoreAll();
     const offer = fakeOffer();
     setup(offer);
-    assert.equal((await as("post", `/api/offers/${OFFER_ID}/apply`, NANNY1, { message: "Mon WhatsApp : 0712345678" })).status, 400);
+    assert.equal((await as("post", `/api/offers/${OFFER_ID}/apply`, NANNY1, { message: "Mon numéro 07a12b34c56d78" })).status, 400);
     assert.equal(offer.applications.length, 0);
   });
 
@@ -682,11 +694,25 @@ describe("Revue de sécurité : négociation", () => {
     assert.equal(create.mock.callCount(), 0);
   });
 
-  test("coordonnées refusées dans une candidature : tentative comptée", async () => {
+  test("coordonnées dans une candidature : masquées, tentative comptée", async () => {
+    const offer = fakeOffer();
+    setup(offer);
+    const strikes = mock.method(User, "findByIdAndUpdate", () => ({ select() { return this; }, lean: async () => ({ fraudAttempts: 1, contactStrikes: 1 }) }));
+    const res = await as("post", `/api/offers/${OFFER_ID}/apply`, NANNY1, { message: "Mon WhatsApp : 0712345678" });
+    assert.equal(res.status, 201);
+    assert.equal(offer.applications.at(-1).message, "Mon •••");
+    assert.equal(res.body.moderation.attempts, 1);
+    assert.match(res.body.moderation.warning, /Avertissement 1\/3$/);
+    assert.deepEqual(strikes.mock.calls[0].arguments[1].$inc, { fraudAttempts: 1, contactStrikes: 1 });
+  });
+
+  test("coordonnées déguisées dans une candidature : refus 400, tentative comptée", async () => {
     setup(fakeOffer());
-    const strikes = mock.method(User, "findByIdAndUpdate", () => ({ select() { return this; }, lean: async () => ({ contactStrikes: 1 }) }));
-    assert.equal((await as("post", `/api/offers/${OFFER_ID}/apply`, NANNY1, { message: "Mon WhatsApp : 0712345678" })).status, 400);
-    assert.deepEqual(strikes.mock.calls[0].arguments[1], { $inc: { contactStrikes: 1 } });
+    const strikes = mock.method(User, "findByIdAndUpdate", () => ({ select() { return this; }, lean: async () => ({ fraudAttempts: 2, contactStrikes: 2 }) }));
+    const res = await as("post", `/api/offers/${OFFER_ID}/apply`, NANNY1, { message: "Mon numéro 07a12b34c56d78" });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.moderation.refused, true);
+    assert.equal(strikes.mock.callCount(), 1);
   });
 
   test("notifications « Candidature non retenue » et « Candidature retirée » : avec la discussion", async () => {

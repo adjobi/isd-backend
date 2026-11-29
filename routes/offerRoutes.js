@@ -7,11 +7,13 @@ const User = require("../models/User");
 const Notification = require("../models/Notification");
 const { ChatMessage } = require("../models/Chat");
 const { PUBLIC_PROVIDER_FIELDS } = require("../controllers/nannyController");
-const { validateOffer, readAmount, readMessage, hasContactError, MAX_COUNTERS, CONTACT_MESSAGE } = require("../validators/offer");
+const { validateOffer, readAmount, readMessage, MAX_COUNTERS } = require("../validators/offer");
 const chat = require("../services/chat");
 const apps = require("../services/applications");
-const { recordContactStrike } = require("../services/moderation");
+const sanctions = require("../services/sanctions");
+const restricted = require("../middleware/restriction");
 const { maskName } = require("../utils/names");
+const { maskContacts } = require("../validators/contact");
 const rateLimit = require("../middleware/rateLimit");
 
 // Champs d'une famille visibles par les prestataires : jamais de téléphone ni d'email.
@@ -90,6 +92,10 @@ function serializeForProvider(offer, userId) {
   const isMine = idOf(acceptedProvider) === userId;
   return {
     ...rest,
+    // Textes publics masqués aussi à l'affichage (sécurité : anciennes données)
+    description: maskContacts(rest.description),
+    city: maskContacts(rest.city),
+    subjects: Array.isArray(rest.subjects) ? rest.subjects.map(maskContacts) : rest.subjects,
     family: paidFor(o, userId) ? o.family : maskName(o.family),
     agreedPrice: isMine ? o.agreedPrice : null,
     agreedUnit: isMine ? o.agreedUnit || null : null,
@@ -106,6 +112,7 @@ function serializeForFamily(offer) {
     // Nom des prestataires réduit à l'initiale, sauf celui de l'accord payé
     applications: (o.applications || []).map((a) => {
       const s = apps.serializeApplication(a);
+      s.message = maskContacts(s.message);
       return paidFor(o, idOf(a.provider)) ? s : { ...s, provider: maskName(s.provider) };
     }),
     activeDiscussions: apps.activeCount(o),
@@ -279,11 +286,11 @@ function closePending(offer, reason, io) {
 // Avec targetProvider : proposition directe à un prestataire précis ; la discussion s'ouvre
 // directement (étape « discussion ») et le prix indiqué reste un budget indicatif.
 // ================================
-router.post("/", auth, offerWriteLimiter, async (req, res) => {
+router.post("/", auth, restricted, offerWriteLimiter, async (req, res) => {
   try {
     if (!familyOnly(req, res)) return undefined;
-    const { data, errors } = validateOffer(req.body);
-    if (hasContactError(errors)) await recordContactStrike(req.user.id, "offer");
+    const { data, errors, contact } = validateOffer(req.body);
+    const moderation = await sanctions.moderate(req.user.id, contact, "offer");
     const { targetProvider } = req.body || {};
     let provider = null;
     if (targetProvider !== undefined && targetProvider !== null && targetProvider !== "") {
@@ -300,7 +307,7 @@ router.post("/", auth, offerWriteLimiter, async (req, res) => {
       }
     }
     if (Object.keys(errors).length) {
-      return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors });
+      return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors, ...(moderation ? { moderation } : {}) });
     }
 
     // Proposition directe = discussion ouverte : plafond par famille.
@@ -329,7 +336,7 @@ router.post("/", auth, offerWriteLimiter, async (req, res) => {
       const budget = offerData.price ? ` (budget indicatif : ${formatPrice(offerData.price)})` : "";
       await notify(provider._id, "Nouvelle proposition directe", `Une famille souhaite discuter avec vous d'une mission${budget}. Ouvrez la discussion pour en parler.`, "booking_request", offer._id, sessionId);
     }
-    return res.status(201).json({ message: "Offre créée", offer, sessionId });
+    return res.status(201).json({ message: "Offre créée", offer, sessionId, ...(moderation ? { moderation } : {}) });
   } catch (err) {
     return fail(res, err, "POST /offers");
   }
@@ -388,7 +395,7 @@ router.get("/my-applications", auth, async (req, res) => {
 // ================================
 // MODIFIER UNE OFFRE (famille) — tant qu'aucun accord n'est conclu
 // ================================
-router.put("/:id", auth, offerWriteLimiter, async (req, res) => {
+router.put("/:id", auth, restricted, offerWriteLimiter, async (req, res) => {
   try {
     if (!familyOnly(req, res)) return undefined;
     const offer = await Offer.findById(req.params.id);
@@ -396,14 +403,14 @@ router.put("/:id", auth, offerWriteLimiter, async (req, res) => {
     if (idOf(offer.family) !== req.user.id) return res.status(403).json({ message: "Non autorisé" });
     if (offer.status === "closed") return res.status(400).json({ message: "Impossible de modifier une offre fermée" });
     if (offer.targetProvider) return res.status(400).json({ message: "Une proposition directe se discute avec le prestataire dans la discussion" });
-    const { data, errors } = validateOffer(req.body, { partial: true, serviceType: offer.serviceType });
-    if (hasContactError(errors)) await recordContactStrike(req.user.id, "offer");
+    const { data, errors, contact } = validateOffer(req.body, { partial: true, serviceType: offer.serviceType });
+    const moderation = await sanctions.moderate(req.user.id, contact, "offer");
     if (Object.keys(errors).length) {
-      return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors });
+      return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors, ...(moderation ? { moderation } : {}) });
     }
     Object.assign(offer, data);
     await offer.save();
-    return res.json({ message: "Offre modifiée", offer });
+    return res.json({ message: "Offre modifiée", offer, ...(moderation ? { moderation } : {}) });
   } catch (err) {
     return fail(res, err, "PUT /offers/:id");
   }
@@ -454,7 +461,7 @@ router.delete("/:id", auth, async (req, res) => {
 // CANDIDATER À UNE OFFRE PUBLIQUE (prestataire)
 // body : { message? } — pas de prix : le salaire se convient plus tard, dans la discussion.
 // ================================
-router.post("/:id/apply", auth, applyLimiter, async (req, res) => {
+router.post("/:id/apply", auth, restricted, applyLimiter, async (req, res) => {
   try {
     if (!providerOnly(req, res)) return undefined;
     const offer = await Offer.findById(req.params.id);
@@ -471,8 +478,8 @@ router.post("/:id/apply", auth, applyLimiter, async (req, res) => {
       return res.status(400).json({ message: apps.stageOf(previous) === "withdrawn" ? "Vous vous êtes retiré de cette offre : vous ne pouvez plus y candidater." : "Vous avez déjà candidaté" });
     }
     const msg = readMessage((req.body || {}).message);
-    if (msg.error === CONTACT_MESSAGE) await recordContactStrike(req.user.id, "application");
-    if (msg.error) return res.status(400).json({ message: msg.error, errors: { message: msg.error } });
+    const moderation = await sanctions.moderate(req.user.id, msg.contact, "application");
+    if (msg.error) return res.status(400).json({ message: msg.error, errors: { message: msg.error }, ...(moderation ? { moderation } : {}) });
 
     offer.applications.push({
       provider: req.user.id, status: "pending", stage: "applied", message: msg.value,
@@ -480,7 +487,7 @@ router.post("/:id/apply", auth, applyLimiter, async (req, res) => {
     });
     await offer.save();
     await notify(offer.family, "Nouvelle candidature", "Un prestataire souhaite réaliser votre mission. Consultez son profil puis choisissez « Discuter » ou « Refuser ».", "booking_request", offer._id);
-    return res.status(201).json({ message: "Candidature envoyée", offer: serializeForProvider(offer, req.user.id) });
+    return res.status(201).json({ message: "Candidature envoyée", offer: serializeForProvider(offer, req.user.id), ...(moderation ? { moderation } : {}) });
   } catch (err) {
     return fail(res, err, "POST /offers/:id/apply");
   }
@@ -490,7 +497,7 @@ router.post("/:id/apply", auth, applyLimiter, async (req, res) => {
 // DISCUTER AVEC UN CANDIDAT (famille) : ouvre la discussion privée
 // 3 discussions actives au maximum par offre.
 // ================================
-router.post("/:offerId/applications/:providerId/discuss", auth, async (req, res) => {
+router.post("/:offerId/applications/:providerId/discuss", auth, restricted, async (req, res) => {
   try {
     const { offer, app } = await loadApplication(req, res, { ...req.params, roles: ["family"] });
     if (!offer) return undefined;
@@ -543,7 +550,7 @@ router.post("/:offerId/applications/:providerId/discuss", auth, async (req, res)
 // body : { agree: true | false } ; false retire son accord tant que l'autre n'a pas confirmé.
 // Les deux d'accord : étape salaire.
 // ================================
-router.post("/:offerId/applications/:providerId/mission-agreement", auth, async (req, res) => {
+router.post("/:offerId/applications/:providerId/mission-agreement", auth, restricted, async (req, res) => {
   try {
     const { agree } = req.body || {};
     if (typeof agree !== "boolean") return res.status(400).json({ message: "Réponse invalide", errors: { agree: "Réponse invalide" } });
@@ -622,7 +629,7 @@ router.post("/:offerId/applications/:providerId/mission-agreement", auth, async 
 // Étape salaire uniquement. Première proposition par l'un ou l'autre, puis chacun son tour,
 // 3 contre-propositions maximum par partie.
 // ================================
-router.post("/:offerId/applications/:providerId/counter", auth, async (req, res) => {
+router.post("/:offerId/applications/:providerId/counter", auth, restricted, async (req, res) => {
   try {
     const { actor, offer, app } = await loadApplication(req, res, req.params);
     if (!offer) return undefined;
@@ -708,14 +715,14 @@ async function acceptPrice(req, res, providerId, roles, where) {
   }
 }
 
-router.post("/:offerId/applications/:providerId/accept", auth, (req, res) =>
+router.post("/:offerId/applications/:providerId/accept", auth, restricted, (req, res) =>
   acceptPrice(req, res, req.params.providerId, ["family", "provider"], "POST /offers/:offerId/applications/:providerId/accept"));
 // Anciennes routes, conservées : famille / prestataire.
-router.post("/:offerId/accept/:providerId", auth, (req, res) => {
+router.post("/:offerId/accept/:providerId", auth, restricted, (req, res) => {
   if (!familyOnly(req, res)) return undefined;
   return acceptPrice(req, res, req.params.providerId, ["family"], "POST /offers/:offerId/accept/:providerId");
 });
-router.post("/:id/accept-proposal", auth, (req, res) => {
+router.post("/:id/accept-proposal", auth, restricted, (req, res) => {
   if (!providerOnly(req, res)) return undefined;
   return acceptPrice(req, res, req.user.id, ["provider"], "POST /offers/:id/accept-proposal");
 });

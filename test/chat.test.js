@@ -520,7 +520,9 @@ describe("Revue de sécurité : chat", () => {
     const strikes = mock.method(User, "findByIdAndUpdate", () => q({ contactStrikes: 2 }));
     await as("post", `${S}/messages`, FAMILY, { text: "mon whatsapp" });
     assert.equal(String(strikes.mock.calls[0].arguments[0]), FAMILY_ID);
-    assert.deepEqual(strikes.mock.calls[0].arguments[1], { $inc: { contactStrikes: 1 } });
+    const update = strikes.mock.calls[0].arguments[1];
+    assert.deepEqual(update.$inc, { fraudAttempts: 1, contactStrikes: 1 });
+    assert.equal(update.$push.fraudLog.$each[0].source, "chat");
   });
 
   test("3e infraction : la candidature est refusée (contact_sharing) et ne compte plus dans les discussions", async () => {

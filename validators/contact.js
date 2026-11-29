@@ -38,6 +38,11 @@ function digitValue(ch) {
 function normalize(text) {
   // Chiffres « keycap » (0️⃣) et sélecteurs de variante : on garde le chiffre seul.
   let s = String(text || "").replace(/[\p{Me}\uFE0E\uFE0F]/gu, "").normalize("NFKC");
+  // « x » minuscule seul entre deux nombres : signe de multiplication (« 2 x 45 min »,
+  // « 0 x 70 x 140 cm »), jamais le romain X.
+  // Dimensions / durées (« 0 x 70 x 140 cm », « 2 x 45 min ») : jamais des chiffres d'un numéro.
+  s = s.replace(/\d+(?:[ \t]*x[ \t]*\d+)+[ \t]*(?:cm|mm|m|km|min|mn|h|kg|g|l|ml|cl|ans?|fois|places?|jours?|semaines?|mois|personnes?|enfants?)\b/gi, (m) => (/x/.test(m) ? " # " : m));
+  s = s.replace(/(?<=\d[ \t]*)x(?=[ \t]*\d)/g, " fois ");
   s = s.replace(/\p{Nd}/gu, (d) => (/[0-9]/.test(d) ? d : digitValue(d)));
   s = s.replace(/[\p{Cf}͏ᅟᅠㅤﾠ]/gu, ""); // caractères invisibles
   s = s.normalize("NFD").replace(/\p{Mn}/gu, "").toLowerCase(); // accents
@@ -268,6 +273,60 @@ function phoneAcrossMessages(fragments, { allowPhones = [] } = {}) {
   if (!found.length) return false;
   // Le numéro doit utiliser le message courant (sinon il a déjà été traité).
   return ivorianNumbers(before).length < found.length || !before.includes(found[found.length - 1]);
+}
+
+// ---------- Mémoire du chat (numéro dicté en plusieurs messages) ----------
+// Un message n'entre dans la mémoire que s'il ressemble à un MORCEAU DE NUMÉRO : chiffres,
+// nombres en lettres, romains ou mots locaux, avec au plus quelques mots de liaison
+// (« puis », « ensuite », « c'est »…) ou d'intention (« mon numéro »). Jamais : une année, une
+// période, un prix, une date, une heure, une quantité avec unité (« 2 jours sur 7 »,
+// « Henri IV, 1589-1610 », « 2 x 45 min »), ni un texte ordinaire. 2 chiffres au moins.
+const CHAT_FILLER = new Set(("puis ensuite apres et alors donc ok bon voila voici c est c'est cest le la les suite fin debut reste encore "
+  + "plus enfin moi stp svp oui la-suite et-puis du coup bref donc tiens").split(/\s+/));
+const CHAT_INTENT = new Set("numero num numer tel telephone portable contact appelle appelez appel bipe joins joignez mon ma whatsapp wa".split(" "));
+function chatFragment(text) {
+  const s = expandNumeric(normalize(text), "fragment");
+  if (/[%€$£]/.test(s)) return null;
+  let filler = 0;
+  let intent = false;
+  for (const w of s.match(/[a-z][a-z']*/g) || []) {
+    if (isNumWord(w) || w in REPEAT) continue;
+    if (CHAT_INTENT.has(w)) { intent = true; continue; }
+    if (CHAT_FILLER.has(w)) { filler += 1; continue; }
+    return null; // autre mot : texte ordinaire, unité, nom (« Henri IV », « jours », « min »)
+  }
+  const words = wordsToDigits(s).text.replace(/[0-9oil|]*\d[0-9oil|]*/g, (tok) => tok.replace(/o/g, "0").replace(/[il|]/g, "1"));
+  if (/(?<!\d)\d{1,2}[/.-]\d{1,2}(?:[/.-](?:19|20)?\d{2})?(?![\d/.-]?\d)/.test(words)) return null; // date
+  if (/(?<!\d)(?:[01]?\d|2[0-3])\s?(?:h|:)\s?(?:[0-5]\d)?(?![a-z:]?\s?\d)/.test(words)) return null; // heure
+  if (/(?<!\d)(?:1[5-9]|20)\d{2}(?!\d)/.test(words)) return null; // année, période
+  // Montant (« 50 000 », « 75000 ») : sans 0 initial, multiple de 500. « 070 910 » reste un morceau.
+  if ((words.match(/(?<!\d)\d{1,3}(?:[\s.]\d{3})+(?!\d)|(?<!\d)\d+000(?!\d)/g) || []).some(isAmount)) return null;
+  const t = words.replace(/[\p{So}\p{Sk}\p{Extended_Pictographic}\p{Co}]/gu, " ");
+  const d = digitGroups(t).join("");
+  if (d.length < 2) return null;
+  return { d, pure: filler === 0 || intent, intent };
+}
+
+// Numéro reconstitué dans la mémoire du chat : fragments dans l'ordre d'envoi, le numéro commence
+// au DÉBUT d'un fragment (01/05/07/21/25/27, « 225 » facultatif) et utilise le message courant.
+// list : [{ d, pure }] du plus ancien au courant. Renvoie null ou { strong } (strong : tous les
+// morceaux utilisés sont purement numériques ou annoncés comme un numéro).
+const IVORIAN_START = /^(?:225)?(?:0[157]|2[157])\d{8}/;
+function chatPhoneAcross(list, { allowPhones = [] } = {}) {
+  const frags = list.filter((f) => f && f.d);
+  if (frags.length < 2) return null;
+  for (let k = 0; k < frags.length - 1; k += 1) {
+    const joined = frags.slice(k).map((f) => f.d).join("");
+    const m = IVORIAN_START.exec(joined);
+    if (!m || isAllowed(m[0], allowPhones)) continue;
+    if (m[0].length <= frags.slice(k, -1).map((f) => f.d).join("").length) continue; // sans le message courant
+    let len = 0;
+    let n = k;
+    while (n < frags.length && len < m[0].length) { len += frags[n].d.length; n += 1; }
+    const used = frags.slice(k, n);
+    return { strong: used.every((f) => f.pure !== false) || used.some((f) => f.intent) };
+  }
+  return null;
 }
 
 // Intention de partager ses coordonnées, sans coordonnée : signalée, jamais bloquée.
@@ -517,4 +576,4 @@ function maskForDisplay(text) {
 // Un texte réduit à des masques et de la ponctuation (élément de liste vide après masquage).
 const onlyMasks = (s) => !String(s || "").replace(/•/g, "").replace(/[\p{P}\p{S}\s]/gu, "");
 
-module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, mentionsSocialNetwork, MASK };
+module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, mentionsSocialNetwork, chatFragment, chatPhoneAcross, MASK };

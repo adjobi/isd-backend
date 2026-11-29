@@ -623,3 +623,76 @@ describe("Signal de modération (tentatives cumulées)", () => {
     assert.ok(mission.validateSync().errors.offerId);
   });
 });
+
+describe("Mémoire du chat : faux positifs (retest 4f068c0)", () => {
+  afterEach(() => mock.restoreAll());
+  const { chatFragment, chatPhoneAcross } = require("../validators/contact");
+  const run = (msgs) => {
+    const f = [];
+    for (const m of msgs) {
+      f.push(chatFragment(m));
+      const r = chatPhoneAcross(f.slice(-5));
+      if (r) return r.strong ? "fort" : "doux";
+    }
+    return null;
+  };
+
+  test("paires honnêtes du testeur : jamais reconstituées", () => {
+    assert.equal(run(["Mi-temps : 2 jours sur 7", "Henri IV, 1589-1610"]), null);
+    assert.equal(run(["Les siècles XIX, XX et XXI", "Henri IV, 1589-1610"]), null);
+    assert.equal(run(["1589-1610", "2018-2020"]), null);
+    for (const first of ["27", "07", "0709", "25 24", "Je propose 50 000", "3 enfants de 4, 6 et 9 ans"]) {
+      assert.equal(run([first, "2 x 45 min, puis 3 x 30 min"]), null, first);
+    }
+  });
+
+  test("« x » minuscule entre deux nombres : multiplication, pas le romain X", () => {
+    for (const t of ["0 x 70 x 140 cm", "2 x 45 min, puis 3 x 30 min", "Lit 0 x 70 x 140 cm et 1 x 90 x 190"]) {
+      assert.equal(containsChatContact(t), false, t);
+      assert.equal(chatFragment(t), null, t);
+    }
+    assert.ok(containsChatContact("0 VII 0 VII X XXXIV LVI ou 07 X 07 X 12 34 56".split(" ou ")[0]));
+    assert.ok(containsChatContact("07 x 09 x 10 x 25 x 24"), "un vrai numéro reste vu");
+  });
+
+  test("5 messages honnêtes à la suite (horaires, prix, âges) : rien", () => {
+    assert.equal(run(["Bonjour, j'ai 2 enfants de 3 et 7 ans", "Ce serait du lundi au vendredi, de 7h à 18h", "Je propose 60 000 FCFA par mois",
+      "Début le 05/01, 5 jours sur 7", "Ok pour 65 000, 2 x 30 min de devoirs le soir"]), null);
+    assert.equal(run(["Mes tarifs : 50 000 - 60 000", "nés en 2018 et 2020", "VII ans d'expérience", "27", "Henri IV, 1589-1610"]), null);
+  });
+
+  test("vrais numéros découpés : toujours reconstitués (chiffres, romains, dioula, baoulé, lettres)", () => {
+    for (const msgs of [["07 07", "12 34", "56 78"], ["0709", "1025 24"], ["07 09", "10", "25 24"], ["070 910", "2524"], ["+225 07", "07 12 34 56"],
+      ["zero sept zero neuf", "dix vingt-cinq vingt-quatre"], ["0 VII", "0 VII XII", "XXXIV LVI"], ["zo VII", "zro VII 12", "XXXIV LVI"],
+      ["sifiri wolonwula", "sifiri wolonwula", "tan ni fila bi saba ni naani 56"], ["zéro nsuo zéro", "nsuo 12", "34 ablanun nin nsiɛn"],
+      ["mon numéro c'est 07 07", "puis 12 34 56"]]) {
+      assert.equal(run(msgs), "fort", msgs.join(" / "));
+    }
+    assert.equal(run(["07 07", "puis 12 34", "et 56 78"]), "doux", "mots de liaison sans intention : incertain");
+  });
+
+  test("reconstitution incertaine : message retenu + rappel, sans avertissement ni tentative", async () => {
+    const session = fakeSession({ status: "discussion" });
+    const { created } = setup(session);
+    const strikes = mock.method(User, "findByIdAndUpdate", () => q({ contactStrikes: 1 }));
+    assert.equal((await as("post", `${S}/messages`, NANNY, { text: "07 07" })).status, 201);
+    assert.equal((await as("post", `${S}/messages`, NANNY, { text: "puis 12 34" })).status, 201);
+    const r = await as("post", `${S}/messages`, NANNY, { text: "et 56 78" });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.blocked, true);
+    assert.equal(r.body.soft, true);
+    assert.equal(r.body.moderation, null);
+    assert.equal(session.warnings?.provider || 0, 0);
+    assert.equal(strikes.mock.callCount(), 0);
+    assert.equal(created.at(-1).meta.kind, "contact_reminder");
+  });
+
+  test("route : messages honnêtes successifs jamais bloqués", async () => {
+    const session = fakeSession({ status: "discussion" });
+    setup(session);
+    for (const text of ["Mi-temps : 2 jours sur 7", "Henri IV, 1589-1610", "Les siècles XIX, XX et XXI", "2 x 45 min, puis 3 x 30 min", "Lit 0 x 70 x 140 cm"]) {
+      const r = await as("post", `${S}/messages`, FAMILY, { text });
+      assert.equal(r.status, 201, text);
+    }
+  });
+});

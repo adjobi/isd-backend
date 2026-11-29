@@ -9,7 +9,7 @@ const { ChatMessage, ChatSession } = require("../models/Chat");
 const Offer = require("../models/Offer");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
-const { containsChatContact, messageDigits, phoneAcrossMessages, hasContactIntent, maskForDisplay } = require("../validators/contact");
+const { containsChatContact, chatFragment, chatPhoneAcross, hasContactIntent, maskForDisplay } = require("../validators/contact");
 const sanctions = require("../services/sanctions");
 const restricted = require("../middleware/restriction");
 const { maskName, hidePendingPhoto } = require("../utils/names");
@@ -237,10 +237,30 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     // Coordonnées : message bloqué (chiffré, visible du seul expéditeur), avertissement, fermeture à la 3e fois.
     // Après paiement de la facture, les coordonnées sont déjà échangées : plus de filtre.
     // Un numéro dicté en plusieurs messages (chiffres ou lettres) est aussi bloqué.
-    const fragment = session.isPaid ? "" : messageDigits(text);
+    // Mémoire : seuls les messages qui ressemblent à un morceau de numéro y entrent (chatFragment).
+    const fragment = session.isPaid ? null : chatFragment(text);
     const previous = session.isPaid ? [] : recentFragments(session, role);
-    const across = !!fragment && phoneAcrossMessages([...previous.map((f) => f.d), fragment]);
-    if (!session.isPaid && (across || containsChatContact(text))) {
+    const across = fragment ? chatPhoneAcross([...previous.map((f) => ({ d: f.d, pure: f.p !== false, intent: !!f.i })), fragment]) : null;
+    const direct = !session.isPaid && containsChatContact(text);
+    // Reconstitution incertaine (morceaux mêlés de mots, sans « mon numéro ») : message retenu avec
+    // le rappel discret, SANS avertissement ni tentative comptée.
+    if (!session.isPaid && !direct && across && !across.strong) {
+      setFragments(session, role, []);
+      const held = await ChatMessage.create({
+        ...base, senderRole: role, type: "blocked", isBlocked: true, visibleTo: role,
+        message: "Message non transmis : il pourrait compléter un numéro de téléphone.",
+        originalEncrypted: encrypt(text),
+      });
+      const note = await chat.systemMessage(session, REMINDER, { type: "warning", visibleTo: role, meta: { kind: "contact_reminder" } });
+      session.lastMessageAt = new Date();
+      await session.save();
+      [held, note].forEach((m) => chat.emitMessage(io, m, session));
+      return res.status(200).json({
+        blocked: true, soft: true, warnings: session.warnings?.[role] || 0, closed: false,
+        messages: [held, note].map(chat.publicMessage), session: chat.publicSession(session), moderation: null,
+      });
+    }
+    if (!session.isPaid && (across || direct)) {
       setFragments(session, role, []);
       if (!session.warnings) session.warnings = { family: 0, provider: 0 };
       const count = (session.warnings[role] || 0) + 1;
@@ -288,7 +308,7 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     session.lastMessageAt = message.createdAt || new Date();
     if (!session.lastReadAt) session.lastReadAt = {};
     session.lastReadAt[role] = session.lastMessageAt;
-    if (fragment) setFragments(session, role, [...previous, { d: fragment.slice(-12), at: new Date() }]);
+    if (fragment) setFragments(session, role, [...previous, { d: fragment.d.slice(-12), p: fragment.pure, i: fragment.intent, at: new Date() }]);
     // Intention sans coordonnée (« mon numéro… », « appelle-moi ») : rappel discret, une fois, non compté.
     let reminder = null;
     if (!session.isPaid && !session.contactReminded?.[role] && hasContactIntent(text)) {

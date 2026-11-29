@@ -706,6 +706,7 @@ describe("Chaîne suspecte : masque à partir du deuxième message", () => {
     return out;
   };
   const chainCase = async (texts) => {
+    require("../routes/chatRoutes").chatLimiter.reset();
     const session = fakeSession({ status: "discussion" });
     const { created } = setup(session);
     const strikes = mock.method(User, "findByIdAndUpdate", () => q({ fraudAttempts: 1, contactStrikes: 1 }));
@@ -772,6 +773,47 @@ describe("Chaîne suspecte : masque à partir du deuxième message", () => {
     for (const text of ["ok", "d'accord", "très bien", "parfait"]) await as("post", `${S}/messages`, NANNY, { text });
     const after = await as("post", `${S}/messages`, NANNY, { text: "Je propose 60 000" });
     assert.equal(after.body.message.message, "Je propose 60 000", "fenêtre de 5 messages écoulée");
+  });
+
+  test("FP-R6 : « Le 27 ? » / « à 8h » / « Il est né le 07 09 » / « 2019 » : rien masqué, aucune tentative", async () => {
+    const texts = ["Le 27 ?", "à 8h", "Il est né le 07 09", "2019"];
+    const { res, strikes } = await chainCase(texts);
+    res.forEach((r, k) => {
+      assert.equal(r.status, 201, texts[k]);
+      assert.equal(r.body.message.message, texts[k], texts[k]);
+      assert.equal(r.body.moderation, undefined, texts[k]);
+    });
+    assert.equal(strikes.mock.callCount(), 0);
+  });
+
+  test("questions et phrases n'ouvrent pas de chaîne : « Le 27 ? » / « à 8h », « Rendez-vous le 05/12 » / « à 9h »", async () => {
+    for (const texts of [["Le 27 ?", "à 8h"], ["Rendez-vous le 05/12", "à 9h"], ["27 mois", "2025"], ["07 ?", "2025"]]) {
+      mock.restoreAll();
+      const { res, strikes } = await chainCase(texts);
+      assert.deepEqual(res.map((r) => r.body.message.message), texts, texts.join(" / "));
+      assert.ok(res.every((r) => r.body.moderation === undefined), texts.join(" / "));
+      assert.equal(strikes.mock.callCount(), 0);
+    }
+  });
+
+  test("« 07 09 » puis « Il est né en 2019 » : masqué, alerte douce, jamais une tentative", async () => {
+    const { res, strikes } = await chainCase(["07 09", "Il est né en 2019", "et lui le 05/12/2021"]);
+    assert.equal(res[1].body.message.message, "Il est né en •••");
+    assert.equal(res[1].body.moderation.strike, false);
+    assert.equal(res[2].body.message.message, "et lui le •••/•••/•••");
+    assert.equal(res[2].body.moderation.strike, false);
+    assert.equal(strikes.mock.callCount(), 0);
+  });
+
+  test("ouvre toujours une chaîne : « 07 09 », « +225 07 », « 0 VII », « zéro sept », « mon numéro c'est 07 07 »", () => {
+    const { chainStart, numericOnly } = require("../validators/contact");
+    for (const t of ["07 09", "+225 07", "0 VII", "zéro sept", "mon numéro c'est 07 07", "00225 05"]) assert.ok(chainStart(t), t);
+    for (const t of ["Le 27 ?", "27 mois", "à 8h", "Il est né le 07 09", "Rendez-vous le 05/12", "07 ?", "le 07"]) assert.equal(chainStart(t), null, t);
+    assert.equal(numericOnly("2025"), true);
+    assert.equal(numericOnly("Il est né en 2019"), false);
+    // Date écrite avec des espaces : jamais un numéro (ancien faux positif)
+    for (const t of ["et lui le 05 12 2021", "né le 12 05 2019"]) assert.equal(containsChatContact(t), false, t);
+    assert.ok(containsChatContact("07 09 10 25 24"));
   });
 
   test("50 phrases honnêtes : n'ouvrent jamais de chaîne (paires et triplets)", () => {

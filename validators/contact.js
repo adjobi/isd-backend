@@ -55,7 +55,9 @@ function normalize(text) {
 // La virgule ne compte que collée (« 07,09,… ») pour laisser passer « 60 000, 70 000 ».
 const SEP = String.raw`(?:[\s.\-_\/\\()\[\]{}|+*#~'"=]|,(?!\s))`;
 const DIGIT_RUN = new RegExp(String.raw`\+?\d(?:${SEP}{0,3}\d)+`, "g");
-const DATE_ONLY = /^\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}$/;
+// Date complète (8 chiffres) : « 12/05/1995 », et aussi avec des espaces « 05 12 2021 » si jour et
+// mois sont valides (un numéro à 8 chiffres n'existe plus depuis 2021).
+const DATE_ONLY = /^(?:\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}|(?:0?[1-9]|[12]\d|3[01]) (?:0?[1-9]|1[0-2]) (?:19|20)\d{2})$/;
 
 // ---------- Nombres en lettres (français, anglais, phonétique courante) ----------
 const UNITS = {
@@ -333,9 +335,25 @@ function chatPhoneAcross(list, { allowPhones = [] } = {}) {
 // Début suspect : morceau de numéro (chatFragment) qui commence par un indicatif ivoirien
 // (01/05/07/21/25/27, précédé ou non de 225 / +225 / 00225), sans être un numéro complet.
 // Renvoie les chiffres du début (sans 00 / 225), ou null.
+// Message PUREMENT numérique : chiffres, nombres en lettres, romains, mots locaux, avec au plus un
+// mot de liaison (« puis », « et », « c'est »…) et des mots d'intention (« mon numéro »). Ni
+// question, ni article, préposition ou mot de contexte (« Le 27 ? », « à 8h », « né le 07 09 »).
+const CHAIN_LINK = new Set(["puis", "ensuite", "et", "apres", "c'est", "cest", "est", "voici", "voila", "suite", "fin", "reste"]);
+function numericOnly(text) {
+  if (/[?¿]/.test(String(text || ""))) return false;
+  const expanded = expandNumeric(normalize(text), "fragment");
+  let links = 0;
+  for (const w of expanded.match(/[a-z][a-z']*/g) || []) {
+    if (isNumWord(w) || w in REPEAT || CHAT_INTENT.has(w) || w === "c") continue;
+    if (CHAIN_LINK.has(w)) { links += 1; continue; }
+    return false;
+  }
+  return links <= 1 && /\d/.test(wordsToDigits(expanded).text);
+}
 const coreDigits = (d) => d.replace(/^00(?=225)/, "").replace(/^225(?=[02])/, "");
 function chainStart(text) {
-  const f = chatFragment(text);
+  if (!numericOnly(text)) return null;
+  const f = chatFragment(text); // ni année, montant, date, heure pour ouvrir une chaîne
   if (!f) return null;
   const core = coreDigits(f.d);
   if (!/^(?:0[157]|2[157])/.test(core) || core.length >= 10) return null;
@@ -349,6 +367,8 @@ const chainComplete = (digits) => /^(?:0[157]|2[157])\d{6}/.test(coreDigits(digi
 // (« à 14h », « le 12/05 », « 3 enfants ») — masquées quand même, mais jamais une tentative.
 const QUANTITY = /\d+\s*(?:h\d*|heures?|min(?:utes?)?|mn|jours?|j|semaines?|mois|ans?|fois|enfants?|eleves?|seances?|cm|mm|km|kg|g|l|ml|cl|%|places?|personnes?)\b/g;
 function chainDigits(text) {
+  // Chiffres dans une phrase (date, heure, âge…) : masqués, jamais comptés pour la tentative.
+  if (!numericOnly(text)) return "";
   let s = expandNumeric(normalize(text), "fragment");
   s = wordsToDigits(s).text;
   s = s.replace(/(?<!\d)\d{1,2}[/.-]\d{1,2}(?:[/.-](?:19|20)?\d{2})?(?![\d/.-]?\d)/g, " ");
@@ -619,4 +639,4 @@ function maskForDisplay(text) {
 // Un texte réduit à des masques et de la ponctuation (élément de liste vide après masquage).
 const onlyMasks = (s) => !String(s || "").replace(/•/g, "").replace(/[\p{P}\p{S}\s]/gu, "");
 
-module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, mentionsSocialNetwork, chatFragment, chatPhoneAcross, chainStart, chainDigits, chainComplete, maskNumericTokens, MASK };
+module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, mentionsSocialNetwork, chatFragment, chatPhoneAcross, chainStart, chainDigits, chainComplete, numericOnly, maskNumericTokens, MASK };

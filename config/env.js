@@ -27,6 +27,8 @@ function checkEnv() {
     if ((process.env.JWT_SECRET || "").length < 64) problems.push("JWT_SECRET doit faire au moins 64 caractères en production");
     if (!corsOrigins().length) problems.push("CORS_ORIGINS doit lister le(s) domaine(s) du site en production");
     if (!process.env.ISD_MOBILE_MONEY_NUMBER) problems.push("ISD_MOBILE_MONEY_NUMBER manquant");
+    // Liste d'interdiction (services/blocklist.js) : clé fixe, jamais changée.
+    if (Buffer.byteLength(process.env.BLOCKLIST_SECRET || "", "utf8") < 32) problems.push("BLOCKLIST_SECRET doit faire au moins 32 octets en production (et ne jamais changer)");
   }
   return problems;
 }

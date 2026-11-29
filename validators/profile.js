@@ -20,7 +20,7 @@ const AVAILABILITY = ["available", "busy", "away", "holiday"];
 // masquage fait refuser le champ. Même détecteur que le chat (validators/contact.js).
 // Prénom / nom : toujours refusés (pas de masquage). Chaque cas est noté dans `contact`
 // ({ masked, refused, excerpts }) : l'appelant compte UNE tentative par requête (services/sanctions.js).
-const { containsChatContact, screenContact, onlyMasks } = require("./contact");
+const { containsChatContact, screenContact, onlyMasks, messageDigits, phoneAcrossMessages } = require("./contact");
 const containsContact = (text) => containsChatContact(text);
 const CONTACT_MESSAGE = "Pas de téléphone, email, lien ni réseau social ici : vos coordonnées sont partagées après paiement de la facture ISD.";
 
@@ -39,6 +39,35 @@ function screenField(value, field, errors, contact, message = CONTACT_MESSAGE) {
   }
   if (contact && !contact.masked.includes(field)) contact.masked.push(field);
   return r.value;
+}
+
+// Numéro réparti entre plusieurs champs ou éléments de liste (« 07 07 07 » + « 07 07 ») :
+// on contrôle l'ensemble des textes publics de la requête ET ceux déjà enregistrés (champs non
+// modifiés). Un numéro reconstitué → refus de tous les champs publics de la requête.
+//   data : valeurs validées de la requête ; stored : document actuel (ou null) ; fields : champs publics.
+const piecesOf = (v) => (Array.isArray(v) ? v : [v]).filter((x) => typeof x === "string" && x);
+function checkSplitContact({ data, stored, fields, errors, contact }) {
+  const asked = fields.filter((f) => data[f] !== undefined && !errors[f]);
+  if (!asked.length) return false;
+  const news = asked.flatMap((f) => piecesOf(data[f]));
+  const olds = stored ? fields.filter((f) => data[f] === undefined).flatMap((f) => piecesOf(stored[f])) : [];
+  if (!news.length) return false;
+  const joined = [...olds, ...news].join(" \n ");
+  let found = containsChatContact(joined) && !containsChatContact(olds.join(" \n "));
+  if (!found) {
+    const frags = [...olds, ...news].map(messageDigits);
+    for (let i = olds.length; i < frags.length && !found; i += 1) {
+      if (!frags[i]) continue;
+      found = phoneAcrossMessages([...frags.filter((_, k) => k !== i), frags[i]]);
+    }
+  }
+  if (!found) return false;
+  for (const f of asked) {
+    errors[f] = CONTACT_MESSAGE;
+    if (contact && !contact.refused.includes(f)) contact.refused.push(f);
+  }
+  if (contact) contact.excerpts.push(news.join(" | "));
+  return true;
 }
 
 // ---------- Lecteurs ----------
@@ -105,6 +134,9 @@ function readPhoto(v, errors) {
   return `data:image/${isPng ? "png" : "jpeg"};base64,${m[2]}`;
 }
 
+// Textes publics d'un profil (contrôle des numéros répartis entre champs).
+const PUBLIC_PROFILE_FIELDS = ["bio", "city", "commune", "skills", "values", "subjects"];
+
 const PROVIDER_ONLY = ["skills", "values", "pricingType", "pricingAmount", "availability", "photoPublic"];
 
 function validateProfile(body, role) {
@@ -166,6 +198,7 @@ function validateProfile(body, role) {
 const hasContactError = (errors) => Object.values(errors || {}).includes(CONTACT_MESSAGE);
 
 module.exports = {
-  validateProfile, readText, readList, readName, screenField, newContactReport, hasContactAttempt,
+  validateProfile, readText, readList, readName, readPhone, screenField, newContactReport, hasContactAttempt, checkSplitContact,
+  PUBLIC_PROFILE_FIELDS,
   containsContact, hasContactError, CONTACT_MESSAGE, PHOTO_MAX_BYTES,
 };

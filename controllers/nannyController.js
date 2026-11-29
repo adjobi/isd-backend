@@ -4,7 +4,7 @@ const User = require("../models/User");
 // et tout autre champ interne ne sortent jamais par cette route.
 const PUBLIC_PROVIDER_FIELDS = [
   "firstName", "lastName", "role", "serviceType",
-  "city", "commune", "photo", "bio", "values", "skills",
+  "city", "commune", "photo", "photoStatus", "bio", "values", "skills",
   "subjects", "pricingType", "pricingAmount",
   "availability", "rating", "isVerified", "createdAt",
 ].join(" ");
@@ -70,6 +70,9 @@ exports.getNannies = async (req, res) => {
 
     const filter = {
       role: type ? type : { $in: PROVIDER_TYPES },
+      // Comptes fermés ou en attente de décision (anti-fraude) : jamais proposés.
+      bannedAt: null,
+      banPending: { $ne: true },
       city: { $regex: escapeRegex(city), $options: "i" },
     };
     if (minPrice !== undefined || maxPrice !== undefined) {

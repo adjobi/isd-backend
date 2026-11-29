@@ -5,18 +5,21 @@ const authMiddleware = require("../middleware/authMiddleware");
 const User = require("../models/User");
 const IdentityCheck = require("../models/IdentityCheck");
 const Report = require("../models/Report");
-const { validateProfile } = require("../validators/profile");
+const { validateProfile, checkSplitContact, PUBLIC_PROFILE_FIELDS } = require("../validators/profile");
 const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
 const photoScan = require("../services/photoScan");
 const restricted = require("../middleware/restriction");
 
 const PHOTO_REFUSED = "Photo refusée : elle contient un numéro, un email, un réseau social ou un code QR.";
+const PHOTO_TOO_LARGE = "Photo trop grande : choisissez une image plus petite.";
+const PHOTO_UNREADABLE = "Image illisible.";
+const BUSY = "Réessayez dans un instant.";
 const PHOTO_REASONS = { phone: "numéro", email: "email", handle: "@compte", link: "lien", social: "réseau social", qr: "code QR" };
 
 // Profil renvoyé à l'utilisateur lui-même : jamais l'historique anti-fraude ni la date de fermeture.
 function selfView(user) {
-  const { bannedAt, fraudLog, contactStrikes, password, ...rest } = user;
+  const { bannedAt, fraudLog, contactStrikes, password, photoPrevious, identityHashes, ...rest } = user;
   return { ...rest, id: user._id, ...sanctions.publicSanction(user) };
 }
 // Modifications de profil limitées par compte (anti-abus, essais répétés de coordonnées).
@@ -78,27 +81,37 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
   try {
     const { updates, errors, contact } = validateProfile(req.body, req.user.role);
     let code;
-    // Nouveau téléphone d'un compte fermé : refusé.
-    if (updates.phone && await blocklist.isBlocked({ phone: updates.phone })) {
+    const current = await User.findById(req.user.id)
+      .select(`firstName lastName isVerified phone photo ${PUBLIC_PROFILE_FIELDS.join(" ")}`).lean();
+    if (!current) return res.status(404).json({ message: "Compte introuvable" });
+
+    // Numéro réparti entre plusieurs champs (ou avec les textes déjà enregistrés) : refus.
+    checkSplitContact({ data: updates, stored: current, fields: PUBLIC_PROFILE_FIELDS, errors, contact });
+
+    // Nouveau téléphone d'un compte fermé : refusé (message neutre).
+    if (updates.phone && updates.phone !== current.phone && await blocklist.isBlocked({ phone: updates.phone })) {
       errors.phone = blocklist.BLOCKED_MESSAGE;
       code = "blocked_identity";
     }
-    // Photo nouvelle : lecture locale du texte et des codes QR (l'ancienne photo est gardée si refus).
-    let photoCheckFailed = null;
-    if (!Object.keys(errors).length && updates.photo) {
-      const current = await User.findById(req.user.id).select("photo").lean();
-      if ((current?.photo || "") !== updates.photo) {
-        const scan = await photoScan.scan(Buffer.from(updates.photo.split(",")[1] || "", "base64"));
-        if (scan.ok && scan.found) {
-          errors.photo = PHOTO_REFUSED;
-          code = "photo_contact";
-          contact.refused.push("photo");
-          contact.excerpts.push(`[photo refusée : ${scan.reasons.map((r) => PHOTO_REASONS[r] || r).join(", ")}]`);
-        } else if (!scan.ok) {
-          photoCheckFailed = scan.error || "erreur inconnue";
-        }
+
+    // Photo nouvelle : dimensions, lecture locale du texte et des codes QR.
+    let photoPending = null;
+    const newPhoto = !Object.keys(errors).length && updates.photo && (current.photo || "") !== updates.photo;
+    if (newPhoto) {
+      const scan = await photoScan.scan(Buffer.from(updates.photo.split(",")[1] || "", "base64"));
+      if (scan.result === "busy") return res.status(503).json({ code: "busy", message: BUSY });
+      if (scan.result === "too_large") return res.status(400).json({ code: "photo_too_large", message: PHOTO_TOO_LARGE, errors: { photo: PHOTO_TOO_LARGE } });
+      if (scan.result === "unreadable") return res.status(400).json({ code: "photo_unreadable", message: PHOTO_UNREADABLE, errors: { photo: PHOTO_UNREADABLE } });
+      if (scan.result === "contact") {
+        errors.photo = PHOTO_REFUSED;
+        code = "photo_contact";
+        contact.refused.push("photo");
+        contact.excerpts.push(`[photo refusée : ${scan.reasons.map((r) => PHOTO_REASONS[r] || r).join(", ")}]`);
+      } else if (scan.result === "ocr_failed") {
+        photoPending = scan.error || "erreur inconnue";
       }
     }
+
     // Coordonnées masquées ou refusées : une seule tentative comptée pour la requête.
     const onlyPhoto = contact.refused.length === 1 && contact.refused[0] === "photo" && !contact.masked.length;
     const moderation = await sanctions.moderate(req.user.id, contact, onlyPhoto ? "photo" : "profile");
@@ -110,25 +123,28 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
     if (Object.keys(updates).length === 0) {
       return res.status(400).json({ message: "Aucune modification à enregistrer" });
     }
+
     // Nom, prénom ou photo réellement modifiés : le badge « Vérifié » ne vaut plus. Il est retiré dans la
     // MÊME écriture que l'enregistrement du profil (jamais avant, jamais en tâche détachée).
-    const nameTouched = updates.firstName !== undefined || updates.lastName !== undefined;
-    const photoTouched = updates.photo !== undefined;
-    let nameChanged = false;
-    let photoChanged = false;
-    let wasVerified = false;
-    if (nameTouched || photoTouched) {
-      const current = await User.findById(req.user.id).select(`firstName lastName isVerified${photoTouched ? " photo" : ""}`).lean();
-      if (!current) return res.status(404).json({ message: "Compte introuvable" });
-      wasVerified = !!current.isVerified;
-      nameChanged = (updates.firstName !== undefined && updates.firstName !== current.firstName)
-        || (updates.lastName !== undefined && updates.lastName !== current.lastName);
-      photoChanged = photoTouched && (updates.photo || "") !== (current.photo || "");
-    }
+    const wasVerified = !!current.isVerified;
+    const nameChanged = (updates.firstName !== undefined && updates.firstName !== current.firstName)
+      || (updates.lastName !== undefined && updates.lastName !== current.lastName);
+    const photoChanged = updates.photo !== undefined && (updates.photo || "") !== (current.photo || "");
     const write = { $set: { ...updates } };
     if (nameChanged || photoChanged) {
       write.$set.isVerified = false;
       write.$unset = { verifiedAt: 1 };
+    }
+    // Photo : contrôlée → visible ; lecture impossible → « en vérification » (cachée aux autres),
+    // l'ancienne photo est gardée pour être rétablie si l'équipe refuse la nouvelle.
+    if (photoChanged) {
+      write.$set.photoStatus = photoPending ? "pending_review" : "ok";
+      if (photoPending) write.$set.photoPrevious = current.photo || "";
+    }
+    // Ancien téléphone gardé en HMAC (bloqué aussi si le compte est fermé un jour).
+    if (updates.phone && current.phone && updates.phone !== current.phone) {
+      const old = blocklist.entriesFor({ phone: current.phone }).map((e) => ({ ...e, at: new Date() }));
+      if (old.length) write.$push = { identityHashes: { $each: old, $slice: -20 } };
     }
     const user = await User.findByIdAndUpdate(req.user.id, write, { new: true, runValidators: true })
       .select("-password")
@@ -145,16 +161,17 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
       const r = await IdentityCheck.updateMany({ user: user._id, status: "pending" }, rejectPendingUpdate(NAME_CHANGED_REASON));
       identityCancelled = (r.modifiedCount || 0) > 0;
     }
-    // Lecture automatique de la photo impossible : photo acceptée, l'équipe ISD vérifie.
-    if (photoCheckFailed && updates.photo) {
+    // Lecture automatique impossible : l'équipe ISD vérifie la photo (Espace ISD › Photos à vérifier).
+    if (photoPending && photoChanged) {
       await Report.create({
         kind: "photo_review", against: user._id, byRole: "system", reason: "photo_review",
-        comment: `Lecture automatique de la nouvelle photo de profil impossible (${photoCheckFailed}) : vérifiez qu'elle ne contient aucune coordonnée.`,
+        comment: `Lecture automatique de la nouvelle photo de profil impossible (${photoPending}) : photo cachée aux autres utilisateurs jusqu'à votre décision.`,
       }).catch((err) => console.error("signalement photo_review", err.message));
     }
     const body = { message: "Profil mis à jour", user: selfView(user) };
     if (moderation) body.moderation = moderation;
-    if (identityCancelled) body.notice = `${NAME_CHANGED_REASON}.`;
+    if (photoPending && photoChanged) body.notice = "Photo enregistrée : elle est en vérification par l'équipe ISD et reste cachée aux autres utilisateurs en attendant.";
+    else if (identityCancelled) body.notice = `${NAME_CHANGED_REASON}.`;
     else if ((nameChanged || photoChanged) && wasVerified) {
       body.notice = "Profil modifié : refaites la vérification d'identité pour retrouver le badge « Identité vérifiée ».";
     }

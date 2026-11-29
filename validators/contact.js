@@ -248,7 +248,7 @@ const PATTERNS = [
   // Email, y compris déguisé : « jean (at) gmail (dot) com », « jean arobase … point com »
   /[^\s@]+@[^\s@]+\.[a-z]{2,}/,
   /[a-z0-9._-]+\s*@\s*[a-z0-9-]+\s*\.\s*[a-z]{2,}\b/,
-  /[([{<]\s*(?:at|arobase)\s*[)\]}>]/,
+  /[([{<]\s*(?:at|arobase|chez)\s*[)\]}>]/,
   /\b(?:point|dot)\s*(?:com|ci|fr|net|org)\b/,
   // Liens et noms de domaine
   /(?:https?:\/\/|www\.)/,
@@ -260,7 +260,29 @@ const PATTERNS = [
   /\b(?:fe(?:ss?e?|ce|s)|fa(?:ce|ss?e?|is))\s*-?\s*b(?:ou|oo|u)(?:c|k|q)\b|\bf(?:c)?bk\b|\blivre\s+des\s+visages\b/,
   // Pseudo @...
   /(?:^|\s)@[a-z0-9_.]{3,}/,
+  // Pages de liens et réseaux plus récents
+  /\blinktr\.?ee\b|\blinktree\b|\bthreads\b|\bfaceb+o+k\b/,
 ];
+
+// Une faute de frappe tolérée sur les mots-clés longs (« faceboook », « whatsaap », « instagam ») :
+// distance d'édition ≤ 1 pour les mots-clés de 8 lettres et plus.
+const FUZZY_KEYWORDS = ["whatsapp", "facebook", "messenger", "instagram", "telegram", "snapchat", "linkedin", "protonmail"];
+function editDistanceAtMost1(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i += 1; j += 1; continue; }
+    edits += 1;
+    if (edits > 1) return false;
+    if (a.length > b.length) i += 1;
+    else if (a.length < b.length) j += 1;
+    else { i += 1; j += 1; }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+const hasFuzzyKeyword = (s) => (s.match(/[a-z]{7,11}/g) || []).some((w) => FUZZY_KEYWORDS.some((k) => editDistanceAtMost1(w, k)));
 
 // Options (réponses de l'équipe ISD) : les coordonnées d'ISD elle-même restent autorisées.
 //   allowPhones : numéros au format international sans « + » (ex. "2250709102524")
@@ -278,15 +300,15 @@ function containsChatContact(text, { allowPhones = [], allowEmails = [], allowIs
   if (w.longest >= 4 && digitGroups(digitText(w.text)).some((g) => /^0[1-9]\d{4,}/.test(g))) return true;
   if (PATTERNS.some((re) => re.test(s))) return true;
   const leet = s.replace(/[0134578@$]/g, (c) => LEET[c]);
-  return SPACED_KEYWORDS.test(s) || SPACED_KEYWORDS.test(leet);
+  return SPACED_KEYWORDS.test(s) || SPACED_KEYWORDS.test(leet) || hasFuzzyKeyword(s) || hasFuzzyKeyword(leet);
 }
 
 // ---------- Masquage (profils, offres, candidatures) ----------
-// Au lieu de refuser un texte public, on remplace chaque coordonnée LOCALISABLE par « ••• ».
+// Seuls les NUMÉROS de téléphone localisables sont masqués (« ••• ») : le reste du texte est gardé.
+// Email, lien, réseau social ou pseudo : le champ est REFUSÉ (masquer laisserait l'identifiant
+// en clair : « aya.kouassi at ••• ••• », « Mon ••• c'est aya_k »).
 // Le texte est normalisé caractère par caractère en gardant la position d'origine de chaque
-// caractère : une coordonnée trouvée dans le texte normalisé est masquée dans le texte d'origine.
-// Un déguisement non localisable (chiffres éparpillés, mots-clés épelés…) reste détecté par
-// containsChatContact() après masquage : l'appelant refuse alors le champ.
+// caractère : un numéro trouvé dans le texte normalisé est masqué dans le texte d'origine.
 const MASK = "•••";
 
 function normalizeChar(c) {
@@ -312,22 +334,8 @@ function normalizeWithMap(text) {
   return { text: out, map };
 }
 
-const SOCIAL_WORDS = String.raw`whats\s*app|whatsap|watsap|ouatsap|wa\.me|wa|facebook|fb|messenger|insta(?:gram)?|ig|tik\s*tok|snap(?:\s*chat)?|telegram|t\.me|signal|imo|linkedin|twitter|wh?ass?app?|wh?atsp|wtsp|wsp|wpp|whatsa|w\.a|viber|skype|discord|botim|we\s*chat|tg|you\s*tube|gmail|yahoo|hotmail|outlook|icloud|protonmail|f(?:c)?bk|(?:fe(?:ss?e?|ce|s)|fa(?:ce|ss?e?|is))\s*-?\s*b(?:ou|oo|u)(?:c|k|q)|livre\s+des\s+visages`;
-const MASK_PATTERNS = [
-  // Emails, y compris « jean (at) gmail (dot) com », « jean arobase gmail point com »
-  /[a-z0-9._%+-]+\s*(?:@|[([{<]\s*(?:at|arobase)\s*[)\]}>]|\barobase\b)\s*[a-z0-9-]+(?:\s*(?:\.|[([{<]?\s*\b(?:point|dot)\b\s*[)\]}>]?)\s*[a-z]{2,})+/g,
-  /[([{<]\s*(?:at|arobase)\s*[)\]}>]/g,
-  /\b(?:point|dot)\s*(?:com|ci|fr|net|org)\b/g,
-  // Liens et noms de domaine
-  /(?:https?:\/\/|www\.)\S+/g,
-  /\b[a-z0-9-]+\.(?:com|ci|net|org|fr|me|io|ly|co|app)\b(?:\/\S*)?/g,
-  // Réseaux sociaux (et l'identifiant qui suit « insta : aya.k »)
-  new RegExp(String.raw`\b(?:${SOCIAL_WORDS})\b(?:\s*(?:[:=]|->)\s*@?[a-z0-9_.]+)?`, "g"),
-  // Pseudo @…
-  /(?:^|(?<=\s))@[a-z0-9_.]{3,}/g,
-  // Numéro entièrement en lettres
-  new RegExp(String.raw`(?:\b(?:${NUMBER_WORDS})\b[\s,.\-]*){6,}`, "g"),
-];
+// Numéro entièrement en lettres (6 nombres ou plus à la suite).
+const NUMBER_WORDS_RUN = new RegExp(String.raw`(?:\b(?:${NUMBER_WORDS})\b[\s,.\-]*){6,}`, "g");
 
 function maskContacts(text) {
   if (typeof text !== "string" || !text) return text;
@@ -336,18 +344,12 @@ function maskContacts(text) {
   if (!norm) return original;
   const ranges = [];
   const add = (start, end) => { if (end > start) ranges.push([map[start][0], map[end - 1][1]]); };
-  for (const re of MASK_PATTERNS) {
-    re.lastIndex = 0;
-    let m;
-    while ((m = re.exec(norm))) {
-      if (!m[0]) { re.lastIndex += 1; continue; }
-      add(m.index, m.index + m[0].replace(/[\s,.\-]+$/, "").length);
-    }
-  }
-  // Numéros : o → 0, i / l / | → 1 dans une suite qui contient déjà un chiffre (même longueur).
+  NUMBER_WORDS_RUN.lastIndex = 0;
+  let m;
+  while ((m = NUMBER_WORDS_RUN.exec(norm))) add(m.index, m.index + m[0].replace(/[\s,.\-]+$/, "").length);
+  // o → 0, i / l / | → 1 dans une suite qui contient déjà un chiffre (même longueur).
   const variant = norm.replace(/[0-9oil|]*\d[0-9oil|]*/g, (tok) => tok.replace(/o/g, "0").replace(/[il|]/g, "1"));
   const run = new RegExp(DIGIT_RUN.source, "g");
-  let m;
   while ((m = run.exec(variant))) {
     const digits = m[0].replace(/\D/g, "");
     if (digits.length < 8 || (digits.length === 8 && DATE_ONLY.test(m[0]))) continue;
@@ -370,15 +372,40 @@ function maskContacts(text) {
   return out + original.slice(pos);
 }
 
-// Texte public : { value, masked, refused }. Refus si une coordonnée déguisée subsiste après masquage.
+// Un « ••• » collé (espaces seulement) à un mot contenant « _ », « . » ou des chiffres :
+// identifiant possible (« aya_k ••• », « •••.ci ») → refus.
+const TOKEN = String.raw`[\p{L}\p{N}_.@\-]+`;
+const NEIGHBOUR = new RegExp(String.raw`(${TOKEN})[ \t]*${MASK}|${MASK}[ \t]*(${TOKEN})`, "gu");
+function maskTouchesIdentifier(value) {
+  NEIGHBOUR.lastIndex = 0;
+  let m;
+  while ((m = NEIGHBOUR.exec(value))) {
+    const tok = (m[1] || m[2] || "").replace(/^-+|-+$/g, "");
+    if (/[\p{L}\p{N}]/u.test(tok) && /[_.\d]/.test(tok)) return true;
+    NEIGHBOUR.lastIndex = m.index + 1;
+  }
+  return false;
+}
+
+// Texte public : { value, masked, refused }.
+// Numéros masqués ; refus si une autre coordonnée (email, lien, réseau social, pseudo, déguisement)
+// subsiste après masquage, ou si un masque touche un identifiant.
 function screenContact(text) {
   if (!containsChatContact(text)) return { value: text, masked: false, refused: false };
   const value = maskContacts(text);
-  if (value === text || containsChatContact(value)) return { value: undefined, masked: false, refused: true };
+  if (value === text || containsChatContact(value) || maskTouchesIdentifier(value)) return { value: undefined, masked: false, refused: true };
   return { value, masked: true, refused: false };
+}
+
+// Affichage public (données anciennes) : numéros masqués ; texte entièrement retiré si une autre
+// coordonnée subsiste.
+function maskForDisplay(text) {
+  if (typeof text !== "string" || !text) return text;
+  const v = maskContacts(text);
+  return containsChatContact(v) || maskTouchesIdentifier(v) ? "" : v;
 }
 
 // Un texte réduit à des masques et de la ponctuation (élément de liste vide après masquage).
 const onlyMasks = (s) => !String(s || "").replace(/•/g, "").replace(/[\p{P}\p{S}\s]/gu, "");
 
-module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, screenContact, onlyMasks, MASK };
+module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, MASK };

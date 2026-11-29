@@ -1,8 +1,9 @@
 // Contrôle des photos de profil DÉJÀ enregistrées (texte, QR), avec la même lecture locale que
-// l'envoi d'une photo (services/photoScan.js). LECTURE SEULE : aucune photo n'est modifiée ni supprimée.
-// Par défaut : affiche le résultat seulement (aucune écriture).
-// --report : crée un signalement « photo_review » pour l'équipe ISD par photo suspecte ou illisible
-//            (sans doublon si un signalement ouvert existe déjà).
+// l'envoi d'une photo (services/photoScan.js). Aucune photo ni aucun compte n'est jamais modifié
+// ou supprimé.
+// Par défaut : aucune écriture en base, le résultat est seulement affiché.
+// --report : seule écriture possible, la création d'un signalement « photo_review » pour l'équipe
+//            ISD par photo suspecte ou illisible (sans doublon si un signalement ouvert existe déjà).
 // Usage : node scripts/scan-existing-photos.js [--report]   (base locale)
 //         sur le serveur en ligne, ajouter --production (choix explicite).
 require("dotenv").config();
@@ -25,10 +26,12 @@ const report = process.argv.includes("--report");
     const users = await User.find({ photo: { $regex: /^data:image\// } }).select("_id photo").lean();
     let flagged = 0;
     for (const u of users) {
-      const r = await photoScan.scan(Buffer.from(u.photo.split(",")[1] || "", "base64"));
-      const suspect = r.ok && r.found;
-      const unreadable = !r.ok;
-      console.log(`${u._id} : ${suspect ? `SUSPECTE (${r.reasons.join(", ")})` : unreadable ? `illisible (${r.error})` : "ok"}`);
+      let r = await photoScan.scan(Buffer.from(u.photo.split(",")[1] || "", "base64"));
+      while (r.result === "busy") r = await photoScan.scan(Buffer.from(u.photo.split(",")[1] || "", "base64"));
+      const suspect = r.result === "contact";
+      const unreadable = r.result !== "clean" && !suspect;
+      if (unreadable) r.error = r.error || r.result;
+      console.log(`${u._id} : ${suspect ? `SUSPECTE (${r.reasons.join(", ")})` : unreadable ? `à vérifier (${r.error})` : "ok"}`);
       if (!(suspect || unreadable)) continue;
       flagged += 1;
       if (!report) continue;

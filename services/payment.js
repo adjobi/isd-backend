@@ -65,6 +65,7 @@ async function ensureInvoice(session, io) {
 // paiement en ligne en cours) dont le salaire ou l'unité diffère de l'accord de l'offre est recalculée
 // avec le même barème (computeFee inchangé). Jamais une facture submitted / paid / waived / rejected.
 // Renvoie la facture (mise à jour ou non) ; une erreur ne bloque jamais la lecture.
+// Idempotent (aucune écriture si la facture est déjà à jour) ; appelé pour la famille seulement.
 const refreshable = (invoice) => invoice?.status === "pending"
   && !invoice.declaration?.transactionRef && !invoice.gateway?.transactionId && !(invoice.declarationCount > 0);
 
@@ -74,8 +75,12 @@ async function refreshInvoice(invoice, io) {
     const offer = await Offer.findById(invoice.offerId).select("agreedPrice agreedUnit duration feeWaived").lean();
     if (!offer?.agreedPrice || offer.feeWaived) return invoice;
     const b = invoice.breakdown || {};
-    const pricing = await getPricing();
-    const fee = computeFee({ agreedPrice: offer.agreedPrice, unit: offer.agreedUnit || b.unit || "month", duration: offer.duration, waived: false }, pricing);
+    // Barème de la facture d'origine : taux qu'elle portait, et offre de lancement évaluée à SA
+    // date de création (jamais une promotion gagnée ou perdue entre-temps).
+    const current = await getPricing();
+    const pricing = { ...current, ...(b.kind === "percent" && b.rate > 0 ? { rate: b.rate } : {}) };
+    const at = invoice.createdAt ? new Date(invoice.createdAt) : new Date();
+    const fee = computeFee({ agreedPrice: offer.agreedPrice, unit: offer.agreedUnit || b.unit || "month", duration: offer.duration, waived: false }, pricing, at);
     if (fee.agreedPrice === b.agreedPrice && fee.unit === b.unit) return invoice;
     const { amount, ...breakdown } = fee;
     invoice.breakdown = breakdown;

@@ -1,19 +1,21 @@
 // Liste d'interdiction (comptes fermés) : téléphone et email normalisés, stockés en HMAC-SHA256.
-// Clé : BLOCKLIST_SECRET, sinon dérivée de JWT_SECRET (changer JWT_SECRET sans BLOCKLIST_SECRET
-// rendrait la liste inopérante : définir BLOCKLIST_SECRET en production).
 const crypto = require("crypto");
 const Blocklist = require("../models/Blocklist");
 
-const BLOCKED_MESSAGE = "Ce numéro ou cet email ne peut pas être utilisé sur ISD.";
+// Message unique (inscription et profil) : ne révèle pas pourquoi l'identité est refusée.
+const BLOCKED_MESSAGE = "Inscription impossible avec ces informations. Contactez le support si besoin.";
 
+// Production : BLOCKLIST_SECRET obligatoire (config/env.js) et JAMAIS changée (sinon la liste
+// devient inopérante). La clé dérivée de JWT_SECRET ne sert qu'en développement.
 function key() {
   if (process.env.BLOCKLIST_SECRET) return process.env.BLOCKLIST_SECRET;
+  if (process.env.NODE_ENV === "production") throw new Error("BLOCKLIST_SECRET manquant");
   return crypto.createHmac("sha256", String(process.env.JWT_SECRET || "")).update("isd-blocklist-v1").digest("hex");
 }
 
 // Téléphone : chiffres seuls, sans 00225 / 225, 10 derniers chiffres.
 function normalizePhone(v) {
-  let d = String(v || "").replace(/\D/g, "");
+  let d = String(v || "").normalize("NFKC").replace(/\D/g, "");
   if (d.startsWith("00225")) d = d.slice(5);
   else if (d.startsWith("225") && d.length >= 13) d = d.slice(3);
   d = d.slice(-10);
@@ -21,15 +23,18 @@ function normalizePhone(v) {
 }
 
 // Email : minuscules ; « +suffixe » retiré ; gmail : points retirés (googlemail = gmail).
+// Yahoo : alias « nom-mot@yahoo.… » (partie après le tiret retirée). Point final du domaine retiré.
+const YAHOO = /^(?:yahoo|ymail|rocketmail)\./;
 function normalizeEmail(v) {
-  const s = String(v || "").trim().toLowerCase();
+  const s = String(v || "").normalize("NFKC").trim().toLowerCase();
   const at = s.lastIndexOf("@");
   if (at < 1) return "";
   let local = s.slice(0, at);
-  let domain = s.slice(at + 1);
+  let domain = s.slice(at + 1).replace(/\.+$/, "");
   local = local.split("+")[0];
   if (domain === "googlemail.com") domain = "gmail.com";
   if (domain === "gmail.com") local = local.replace(/\./g, "");
+  if (YAHOO.test(domain)) local = local.split("-")[0];
   return local && domain ? `${local}@${domain}` : "";
 }
 
@@ -56,15 +61,20 @@ async function isBlocked({ phone, email }) {
   }
 }
 
+// Ajout : téléphone et email actuels + historique (anciens téléphones / emails, déjà en HMAC).
 async function add(user, by = null) {
-  for (const e of entriesFor(user)) {
-    await Blocklist.updateOne({ hash: e.hash }, { $setOnInsert: { ...e, user: user._id, by } }, { upsert: true });
+  const entries = [...entriesFor(user), ...(user.identityHashes || []).map((h) => ({ kind: h.kind, hash: h.hash }))];
+  const seen = new Set();
+  for (const e of entries) {
+    if (!e.hash || seen.has(e.hash)) continue;
+    seen.add(e.hash);
+    await Blocklist.updateOne({ hash: e.hash }, { $setOnInsert: { kind: e.kind, hash: e.hash, user: user._id, by } }, { upsert: true });
   }
 }
 
+// Retrait : uniquement les entrées ajoutées pour CE compte.
 async function remove(user) {
-  const hashes = entriesFor(user).map((x) => x.hash);
-  await Blocklist.deleteMany({ $or: [{ user: user._id }, { hash: { $in: hashes } }] });
+  await Blocklist.deleteMany({ user: user._id });
 }
 
 module.exports = { normalizePhone, normalizeEmail, entriesFor, isBlocked, add, remove, BLOCKED_MESSAGE };

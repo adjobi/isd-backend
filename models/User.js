@@ -39,6 +39,10 @@ const userSchema = new mongoose.Schema(
     photo: { type: String, default: "" },                // ✅ photo de profil (base64 ou URL)
     photoUpdatedAt: { type: Date, default: null },       // version de la photo (adresse publique)
     photoPublic: { type: Boolean, default: false },      // prestataire : accepte que sa photo soit visible sur le site public
+    // Photo dont la lecture automatique (texte, QR) a échoué : enregistrée mais jamais montrée aux
+    // autres tant que l'équipe ISD ne l'a pas validée (Espace ISD › Photos à vérifier).
+    photoStatus: { type: String, enum: ["ok", "pending_review"], default: "ok" },
+    photoPrevious: { type: String, default: "", select: false }, // rétablie si l'équipe refuse la nouvelle
     bio: { type: String, default: "" },                  // description du profil
     values: { type: [String], default: [] },             // ✅ valeurs (ex: ponctualité, bienveillance)
     skills: { type: [String], default: [] },              // ✅ compétences (premiers secours, cuisine, etc.)
@@ -75,6 +79,13 @@ const userSchema = new mongoose.Schema(
     banPending: { type: Boolean, default: false },        // en attente de la décision de l'équipe ISD
     bannedAt: { type: Date, default: null },              // compte fermé : connexion et jetons refusés
     // Historique des tentatives (extraits MASQUÉS), 50 dernières : réservé à l'équipe ISD.
+    // Anciens téléphones / emails du compte, en HMAC (services/blocklist.js) : ajoutés à la liste
+    // d'interdiction si le compte est fermé. Jamais en clair.
+    identityHashes: {
+      type: [new mongoose.Schema({ kind: String, hash: String, at: Date }, { _id: false })],
+      default: [],
+      select: false,
+    },
     fraudLog: {
       type: [new mongoose.Schema({
         source: String, at: Date, fields: [String], excerpt: String,

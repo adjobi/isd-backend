@@ -29,6 +29,7 @@ const SOURCE_LABELS = {
   profile: "profil",
   register: "inscription",
   photo: "photo de profil",
+  booking: "demande de réservation",
 };
 
 const formatDate = (d) => new Intl.DateTimeFormat("fr-FR", { dateStyle: "long", timeStyle: "short", timeZone: "Africa/Abidjan" }).format(new Date(d));
@@ -37,7 +38,12 @@ const formatDate = (d) => new Intl.DateTimeFormat("fr-FR", { dateStyle: "long", 
 // chiffres et @ masqués aussi. Jamais de coordonnée en clair dans l'historique.
 function safeExcerpt(text) {
   let s = maskContacts(String(text || "").replace(/\s+/g, " ").trim());
-  if (containsChatContact(s)) s = s.replace(/[0-9@\p{Nd}]/gu, "•");
+  // Coordonnée non masquable (email, lien, réseau, pseudo) ou identifiant collé à un numéro :
+  // chaque mot suspect est remplacé.
+  if (containsChatContact(s) || s.includes("•••")) {
+    s = s.replace(/\S+/g, (w) => (/[@_.\d\p{Nd}]/u.test(w) || containsChatContact(w) ? "•••" : w));
+    if (containsChatContact(s)) s = s.replace(/[\p{L}\p{N}]/gu, "•");
+  }
   return s.length > EXCERPT_MAX ? `${s.slice(0, EXCERPT_MAX - 1)}…` : s;
 }
 

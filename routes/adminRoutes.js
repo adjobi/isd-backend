@@ -464,7 +464,7 @@ router.param("userId", (req, res, next, id) => {
   return next();
 });
 
-const SANCTION_FIELDS = "firstName lastName role phone email isAdmin fraudAttempts sanctionLevel restrictedUntil banPending bannedAt +fraudLog";
+const SANCTION_FIELDS = "firstName lastName role phone email isAdmin fraudAttempts sanctionLevel restrictedUntil banPending bannedAt +fraudLog +identityHashes";
 const SANCTION_FILTERS = {
   ban_pending: () => ({ banPending: true, bannedAt: null }),
   restricted: (now) => ({ restrictedUntil: { $gt: now }, banPending: { $ne: true }, bannedAt: null }),
@@ -481,7 +481,7 @@ function sanctionState(u, now = new Date()) {
 }
 
 function serializeSanctioned(u, now = new Date()) {
-  const { fraudLog, isAdmin, ...rest } = u;
+  const { fraudLog, isAdmin, identityHashes, ...rest } = u;
   return {
     ...rest,
     fraudAttempts: u.fraudAttempts || 0,
@@ -545,6 +545,8 @@ async function sanctionAction(req, res, action) {
     await user.save();
     await blocklist.add(user, req.user.id);
     await closeBanReview(req, user._id, n.note || "Bannissement confirmé");
+    // Connexions temps réel ouvertes : coupées tout de suite.
+    try { req.app.get("io")?.in(`user:${user._id}`).disconnectSockets(true); } catch (err) { console.error("déconnexion socket", err.message); }
     await audit(req, "user_banned", { userId: String(user._id), fraudAttempts: user.fraudAttempts, note: n.note });
   } else if (action === "lift") {
     if (state === "banned") return res.status(409).json({ message: "Ce compte est fermé : utilisez « Débannir »." });
@@ -584,6 +586,51 @@ async function sanctionAction(req, res, action) {
 router.post("/sanctions/:userId/ban", (req, res) => sanctionAction(req, res, "ban").catch((err) => serverError(res, err)));
 router.post("/sanctions/:userId/lift", (req, res) => sanctionAction(req, res, "lift").catch((err) => serverError(res, err)));
 router.post("/sanctions/:userId/unban", (req, res) => sanctionAction(req, res, "unban").catch((err) => serverError(res, err)));
+
+// ================================
+// PHOTOS DE PROFIL À VÉRIFIER (lecture automatique impossible) : cachées aux autres en attendant
+// ================================
+router.get("/photos", async (req, res) => {
+  try {
+    const users = await User.find({ photoStatus: "pending_review" }).select("firstName lastName role photo photoUpdatedAt").sort({ photoUpdatedAt: 1 }).limit(50).lean();
+    return res.json({ users });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+async function decidePhoto(req, res, approve) {
+  const n = readNote(req.body);
+  if (n.error) return res.status(400).json({ message: n.error, errors: { note: n.error } });
+  const fraud = req.body?.fraud === true;
+  if (String(req.params.userId) === String(req.user.id)) return res.status(403).json({ message: "Vous ne pouvez pas décider pour votre propre compte." });
+  const user = await User.findById(req.params.userId).select("photo photoStatus +photoPrevious");
+  if (!user) return res.status(404).json({ message: "Compte introuvable" });
+  if (user.photoStatus !== "pending_review") return res.status(409).json({ message: "Cette photo n'est pas en attente de vérification." });
+  if (!approve) user.photo = user.photoPrevious || ""; // l'ancienne photo (contrôlée) est rétablie
+  user.photoStatus = "ok";
+  user.photoPrevious = "";
+  await user.save();
+  try {
+    await Report.updateMany({ kind: "photo_review", against: user._id, status: "open" },
+      { $set: { status: "handled", handledBy: req.user.id, handledAt: new Date(), note: n.note || (approve ? "Photo validée" : "Photo refusée") } });
+  } catch (err) {
+    console.error("signalement photo_review", err.message);
+  }
+  // Photo refusée pour coordonnées : tentative comptée (échelle de sanctions habituelle).
+  if (!approve && fraud) await sanctions.recordAttempt(user._id, { source: "photo", fields: ["photo"], excerpt: "[photo refusée par l'équipe ISD]" });
+  await audit(req, approve ? "photo_approved" : "photo_rejected", { userId: String(user._id), fraud, note: n.note });
+  await Notification.create({
+    userId: user._id, type: "system_alert",
+    title: approve ? "Photo validée" : "Photo refusée",
+    message: approve ? "Votre nouvelle photo de profil est validée : elle est maintenant visible." : "Votre nouvelle photo de profil n'a pas été acceptée par l'équipe ISD : votre photo précédente est conservée.",
+    metadata: { kind: "photo_review" },
+  }).catch((err) => console.error("notification photo", err.message));
+  return res.json({ message: approve ? "Photo validée" : "Photo refusée", user: { _id: user._id, photoStatus: user.photoStatus } });
+}
+
+router.post("/photos/:userId/approve", (req, res) => decidePhoto(req, res, true).catch((err) => serverError(res, err)));
+router.post("/photos/:userId/reject", (req, res) => decidePhoto(req, res, false).catch((err) => serverError(res, err)));
 
 // ================================
 // JOURNAL DES ACTIONS (100 dernières)

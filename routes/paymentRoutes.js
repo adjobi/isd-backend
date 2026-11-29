@@ -12,7 +12,7 @@ const Notification = require("../models/Notification");
 const Report = require("../models/Report");
 const MissionReview = require("../models/MissionReview");
 const chat = require("../services/chat");
-const { maskName } = require("../utils/names");
+const { maskName, hidePendingPhoto } = require("../utils/names");
 const payment = require("../services/payment");
 const cinetpay = require("../services/cinetpay");
 const engagement = require("../services/engagement");
@@ -45,7 +45,8 @@ async function loadInvoice(req, res) {
     }
   }
   const role = payment.invoiceRole(invoice, req.user.id);
-  if (invoice && role) invoice = await payment.refreshInvoice(invoice, req.app.get("io"));
+  // Filet « prix convenu » : pour la famille (qui règle) seulement, jamais sur une lecture du prestataire.
+  if (invoice && role === "family") invoice = await payment.refreshInvoice(invoice, req.app.get("io"));
   if (!invoice || !role) {
     res.status(404).json({ message: "Facture introuvable. Elle est créée quand la date de début est convenue dans le chat." });
     return {};
@@ -84,19 +85,19 @@ router.get("/mine", auth, async (req, res) => {
     const invoices = await Invoice.find({ $or: [{ family: me }, { provider: me }] }).sort({ createdAt: -1 }).limit(50).lean();
     const list = await Promise.all(invoices.map(async (raw) => {
       // Facture à payer : recalculée si le salaire convenu a changé (filet de sécurité).
-      const inv = raw.status === "pending" && typeof Invoice.hydrate === "function"
+      const inv = raw.status === "pending" && payment.invoiceRole(raw, me) === "family" && typeof Invoice.hydrate === "function"
         ? (await payment.refreshInvoice(Invoice.hydrate(raw), req.app.get("io"))).toObject()
         : raw;
       const role = payment.invoiceRole(inv, me);
       const [offer, other, contract] = await Promise.all([
         Offer.findById(inv.offerId).select("description serviceType city agreedPrice duration").lean(),
-        User.findById(role === "family" ? inv.provider : inv.family).select("firstName lastName photo role").lean(),
+        User.findById(role === "family" ? inv.provider : inv.family).select("firstName lastName photo photoStatus role").lean(),
         inv.status === "paid" ? Contract.findOne({ offerId: inv.offerId }).select("acceptedAt endedAt").lean() : null,
       ]);
       // État de la mission : à confirmer, en cours, fin programmée, terminée
       const mission = contract ? { state: engagement.stateOf(contract), endedAt: contract.endedAt } : null;
       // Nom complet de l'autre partie seulement une fois la facture ISD réglée
-      return { ...serializeInvoice(inv, role), role, offer, other: inv.status === "paid" ? other : maskName(other), mission };
+      return { ...serializeInvoice(inv, role), role, offer, other: inv.status === "paid" ? hidePendingPhoto(other) : maskName(other), mission };
     }));
     return res.json(list);
   } catch (err) {

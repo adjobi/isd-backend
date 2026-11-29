@@ -438,6 +438,8 @@ describe("Vérification d'identité : profil et actions", () => {
   const VERIFIED = { _id: NANNY_ID, role: "nanny", firstName: "Awa", lastName: "Koné", photo: PROFILE, photoUpdatedAt: new Date(), isVerified: true, verifiedAt: new Date() };
   const profileMocks = ({ current = VERIFIED, cancelled = 0, delayMs = 0 } = {}) => {
     const state = { written: false };
+    // Images de ces tests : en-têtes minimaux → contrôle de la photo simulé « propre ».
+    mock.method(require("../services/photoScan"), "scan", async () => ({ result: "clean" }));
     mock.method(User, "findById", () => q(current));
     const upd = mock.method(User, "updateOne", async () => ({ modifiedCount: 1 }));
     const write = mock.method(User, "findByIdAndUpdate", (id, u) => {
@@ -513,12 +515,13 @@ describe("Vérification d'identité : profil et actions", () => {
     assert.equal(res.body.notice, undefined);
   });
 
-  test("autre modification du profil : vérification conservée, profil non relu", async () => {
+  test("autre modification du profil : vérification conservée, profil relu une seule fois", async () => {
     const { upd, write, many } = profileMocks();
     const look = User.findById;
     const res = await as("put", "/api/auth/profile", NANNY, { bio: "Nounou depuis 5 ans" });
     assert.equal(res.status, 200);
-    assert.equal(look.mock.callCount(), 0);
+    // Relu une fois : textes enregistrés (numéro réparti entre champs), jamais d'autre écriture.
+    assert.equal(look.mock.callCount(), 1);
     assert.equal(upd.mock.callCount(), 0);
     assert.equal(many.mock.callCount(), 0);
     assert.equal(write.mock.calls[0].arguments[1].$unset, undefined);

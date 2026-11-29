@@ -4,7 +4,12 @@ const bookingController = require("../controllers/bookingController");
 const authMiddleware = require("../middleware/authMiddleware");
 const restricted = require("../middleware/restriction");
 // CREATE
-router.post("/", authMiddleware, restricted, bookingController.createBooking);
+// Réservations limitées par compte (anti-abus).
+const bookingLimiter = require("../middleware/rateLimit")({
+  windowMs: 60 * 60 * 1000, max: 10, key: (req) => req.user?.id,
+  message: "Trop de réservations en peu de temps. Réessayez dans une heure.",
+});
+router.post("/", authMiddleware, restricted, bookingLimiter, bookingController.createBooking);
 // FAMILY
 router.get("/family", authMiddleware, bookingController.getFamilyBookings);
 // PROVIDER
@@ -23,3 +28,4 @@ router.put("/:id/hide", authMiddleware, bookingController.hideBooking);
 // NOTER LA COLLABORATION (après une mission terminée)
 router.post("/:id/review", authMiddleware, restricted, bookingController.submitReview);
 module.exports = router;
+module.exports.bookingLimiter = bookingLimiter;

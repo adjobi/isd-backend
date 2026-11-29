@@ -1,13 +1,17 @@
 const mongoose = require("mongoose");
 const Booking = require("../models/Booking");
 const Offer = require("../models/Offer");
+const User = require("../models/User");
+const sanctions = require("../services/sanctions");
+const { readText, newContactReport, checkSplitContact } = require("../validators/profile");
+const { readAmount } = require("../validators/offer");
 const Notification = require("../models/Notification");
 const BookingReview = require("../models/BookingReview");
 const { maskName, toPlain } = require("../utils/names");
 
 // Autre partie d'une réservation : profil public seulement (jamais téléphone, email ni mot de passe),
 // nom réduit à l'initiale (pas de facture ISD réglée sur une réservation).
-const PUBLIC_USER = "firstName lastName photo role city commune availability rating isVerified";
+const PUBLIC_USER = "firstName lastName photo photoStatus role city commune availability rating isVerified";
 // Réservation issue d'une offre conclue : le salaire est TOUJOURS celui de l'accord
 // (offer.agreedPrice / agreedUnit), jamais un prix envoyé par l'app.
 const OFFER_PRICE_FIELDS = "agreedPrice agreedUnit family acceptedProvider";
@@ -51,12 +55,30 @@ async function notifyUser(req, { userId, title, message, type, bookingId }) {
 // ======================
 // CREATE BOOKING
 // ======================
+// Ancien parcours « réservation » : famille uniquement, prestataire réel et actif, textes contrôlés
+// comme les offres (numéros masqués, autres coordonnées refusées, tentative comptée).
 exports.createBooking = async (req, res) => {
   try {
+    if (req.user.role !== "family") return res.status(403).json({ message: "Réservé aux familles" });
     const io = req.app.get("io");
-    const onlineUsers = req.app.get("onlineUsers");
-    const { providerId, type, description, city, offerId } = req.body;
-    let { price, pricingType } = req.body;
+    const onlineUsers = req.app.get("onlineUsers") || new Map();
+    const body = req.body || {};
+    const { providerId, offerId } = body;
+    let { price, pricingType } = body;
+    const errors = {};
+    const contact = newContactReport();
+
+    let provider = null;
+    if (!mongoose.isValidObjectId(providerId)) errors.providerId = "Prestataire invalide";
+    else {
+      provider = await User.findById(providerId).select("role bannedAt banPending").lean();
+      if (!provider || !["nanny", "tutor"].includes(provider.role) || provider.bannedAt || provider.banPending) errors.providerId = "Prestataire introuvable";
+    }
+    const description = body.description === undefined || body.description === null || body.description === ""
+      ? "" : readText(body.description, { field: "description", min: 0, max: 600, label: "La description", errors, contact });
+    const city = readText(typeof body.city === "string" ? body.city : "", { field: "city", min: 2, max: 60, label: "La ville", errors, contact });
+    checkSplitContact({ data: { description: description || undefined, city }, stored: null, fields: ["description", "city"], errors, contact });
+
     let linkedOffer = null;
     if (offerId !== undefined && offerId !== null && offerId !== "") {
       if (!mongoose.isValidObjectId(offerId)) return res.status(400).json({ message: "Offre invalide" });
@@ -68,10 +90,20 @@ exports.createBooking = async (req, res) => {
         pricingType = offer.agreedUnit || pricingType;
       }
     }
+    if (!linkedOffer || !price) {
+      const a = readAmount(price);
+      if (a.error) errors.price = a.error;
+    }
+    if (pricingType !== undefined && !["hour", "day", "session", "month"].includes(pricingType)) errors.pricingType = "Unité de tarif invalide";
+
+    const moderation = await sanctions.moderate(req.user.id, contact, "booking");
+    if (Object.keys(errors).length) {
+      return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors, ...(moderation ? { moderation } : {}) });
+    }
     const booking = await Booking.create({
       familyId: req.user.id,
       providerId,
-      type,
+      serviceType: provider.role,
       description,
       city,
       price,
@@ -79,19 +111,21 @@ exports.createBooking = async (req, res) => {
       ...(linkedOffer ? { offerId: linkedOffer } : {}),
       status: "pending",
     });
-    const providerSocket = onlineUsers.get(providerId);
-    if (providerSocket) {
+    const providerSocket = onlineUsers.get(String(providerId));
+    if (providerSocket && io) {
       io.to(providerSocket).emit("new_booking", {
         message: "Nouvelle demande de réservation",
         booking,
       });
     }
-    res.status(201).json({
+    return res.status(201).json({
       message: "Booking envoyé + notification live",
       booking,
+      ...(moderation ? { moderation } : {}),
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("createBooking", error);
+    return res.status(500).json({ message: "Réservation impossible pour le moment. Réessayez." });
   }
 };
 

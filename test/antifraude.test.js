@@ -34,7 +34,7 @@ const ADMIN = tokenFor(ADMIN_ID, "family");
 const HOUR = 3600 * 1000;
 
 const q = (doc) => {
-  const o = { select: () => o, sort: () => o, limit: () => o, populate: () => o, lean: async () => doc };
+  const o = { select: () => o, sort: () => o, skip: () => o, limit: () => o, populate: () => o, lean: async () => doc };
   o.then = (res, rej) => Promise.resolve(doc).then(res, rej);
   return o;
 };
@@ -53,17 +53,23 @@ const quiet = () => {
   return reports;
 };
 
-const reset = () => { mock.restoreAll(); sanctions.clearCache(); throttle.reset(); };
+const { registerLimiter } = require("../routes/authRoutes");
+const { limiters: offerLimiters } = require("../routes/offerRoutes");
+const reset = () => {
+  mock.restoreAll(); sanctions.clearCache(); throttle.reset(); registerLimiter.reset();
+  Object.values(offerLimiters).forEach((l) => l.reset());
+};
 after(() => photoScan.shutdown());
 
 describe("Masquage des coordonnées", () => {
   afterEach(reset);
-  test("coordonnées localisables masquées par « ••• », le reste est gardé", () => {
+  test("seuls les numéros sont masqués par « ••• », le reste est gardé", () => {
     assert.equal(maskContacts("Appelez-moi au 07 09 10 25 24 merci"), "Appelez-moi au ••• merci");
-    assert.equal(maskContacts("Mon email : aya.k@gmail.com !"), "Mon email : ••• !");
-    assert.equal(maskContacts("Contact +225 0709102524 ou wa.me/2250709102524"), "Contact ••• ou •••");
-    assert.equal(maskContacts("Mon insta : aya.k"), "Mon •••");
     assert.equal(maskContacts("Ｏ７ ０９ １０ ２５ ２４ fin"), "••• fin");
+    assert.equal(maskContacts("zéro sept zéro neuf dix vingt-cinq vingt-quatre"), "•••");
+    // Email, lien, réseau : pas masqués (le champ est refusé, voir ci-dessous)
+    assert.equal(maskContacts("Mon email : aya.k@gmail.com"), "Mon email : aya.k@gmail.com");
+    assert.equal(screenContact("Appelez le 0709102524.").value, "Appelez le •••.");
     assert.equal(maskContacts("Nounou depuis 8 ans, 60 000 FCFA par mois, née le 12/05/1995"), "Nounou depuis 8 ans, 60 000 FCFA par mois, née le 12/05/1995");
   });
 
@@ -81,7 +87,7 @@ describe("Masquage des coordonnées", () => {
     mock.method(User, "findById", () => q({ _id: USER_ID, firstName: "A", lastName: "B", photo: "" }));
     mock.method(IdentityCheck, "updateMany", async () => ({ modifiedCount: 0 }));
     quiet();
-    const res = await as("put", "/api/auth/profile", NANNY, { bio: "Appelez le 0709102524", skills: ["Cuisine", "aya@gmail.com"], commune: "Cocody" });
+    const res = await as("put", "/api/auth/profile", NANNY, { bio: "Appelez le 0709102524", skills: ["Cuisine", "05 01 02 03 04"], commune: "Cocody" });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.user.bio, "Appelez le •••");
     assert.deepEqual(res.body.user.skills, ["Cuisine"]); // élément réduit à « ••• » : retiré
@@ -90,7 +96,7 @@ describe("Masquage des coordonnées", () => {
     const entry = strikes[0].arguments[1].$push.fraudLog.$each[0];
     assert.equal(entry.source, "profile");
     assert.deepEqual(entry.fields, ["bio", "skills"]);
-    assert.doesNotMatch(entry.excerpt, /0709102524|gmail/); // extrait masqué
+    assert.doesNotMatch(entry.excerpt, /0709102524|05 01 02/); // extrait masqué
     assert.deepEqual(res.body.moderation, {
       masked: true, refused: false, fields: ["bio", "skills"], attempts: 1, sanction: null,
       warning: `${sanctions.ALERT} Avertissement 1/3`,
@@ -104,16 +110,22 @@ describe("Masquage des coordonnées", () => {
     counter({});
     quiet();
     const base = { lastName: "Kouassi", email: "aya@exemple.ci", password: "motdepasse1", role: "tutor", phone: "+2250712345678", city: "Abidjan" };
-    const res = await request(app).post("/api/auth/register").send({ ...base, firstName: "Aya", commune: "Cocody 0709102524", subjects: ["Maths", "insta : aya.k"] });
+    const res = await request(app).post("/api/auth/register").send({ ...base, firstName: "Aya", commune: "Cocody, tél 0709102524", subjects: ["Maths", "0501020304"], serviceType: "nanny" });
     assert.equal(res.status, 201, JSON.stringify(res.body));
     const saved = create.mock.calls[0].arguments[0];
-    assert.equal(saved.commune, "Cocody •••");
+    assert.equal(saved.commune, "Cocody, tél •••");
     assert.deepEqual(saved.subjects, ["Maths"]);
+    assert.equal(saved.phone, "+2250712345678"); // lu par readPhone
+    assert.equal(saved.serviceType, "tutor"); // toujours celui du profil
     assert.equal(res.body.moderation.attempts, 1);
     assert.equal(res.body.user.fraudAttempts, 1);
-    const bad = await request(app).post("/api/auth/register").send({ ...base, firstName: "Aya whatsapp" });
-    assert.equal(bad.status, 400);
-    assert.ok(bad.body.errors.firstName);
+    for (const [body, field] of [[{ ...base, firstName: "Aya whatsapp" }, "firstName"], [{ ...base, firstName: "Aya2" }, "firstName"],
+      [{ ...base, firstName: "Aya", phone: "12345" }, "phone"], [{ ...base, firstName: "Aya", role: "admin" }, "role"],
+      [{ ...base, firstName: "Aya", subjects: ["insta : aya.k"] }, "subjects"], [{ ...base, firstName: "Aya", city: "Abidjan 07 07 07", commune: "07 07" }, "city"]]) {
+      const bad = await request(app).post("/api/auth/register").send(body);
+      assert.equal(bad.status, 400, JSON.stringify(body));
+      assert.ok(bad.body.errors[field], field);
+    }
   });
 });
 
@@ -316,12 +328,13 @@ describe("Espace ISD : sanctions", () => {
     ]) {
       const r = await request(app).post("/api/auth/register").send(body);
       assert.equal(r.status, 403, JSON.stringify(body));
-      assert.deepEqual(r.body, { code: "blocked_identity", message: "Ce numéro ou cet email ne peut pas être utilisé sur ISD." });
+      assert.deepEqual(r.body, { code: "blocked_identity", message: "Inscription impossible avec ces informations. Contactez le support si besoin." });
     }
     assert.equal(create.mock.callCount(), 0);
     // Changement de téléphone vers un numéro interdit
     sanctions.clearCache();
     banned.mock.mockImplementation(async () => null);
+    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000f9", phone: "+2250101010101", photo: "" }));
     const p = await as("put", "/api/auth/profile", FAMILY, { phone: "07 12 34 56 78" });
     assert.equal(p.status, 400);
     assert.equal(p.body.code, "blocked_identity");
@@ -335,8 +348,8 @@ describe("Espace ISD : sanctions", () => {
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.message, "Compte rétabli");
     assert.equal(doc.bannedAt, null);
-    const hashes = del.mock.calls[0].arguments[0].$or[1].hash.$in;
-    assert.deepEqual(hashes, blocklist.entriesFor(doc).map((e) => e.hash));
+    // Uniquement les entrées de CE compte
+    assert.deepEqual(del.mock.calls[0].arguments[0], { user: USER_ID });
     assert.equal(logs.mock.calls[0].arguments[0].action, "user_unbanned");
     assert.equal((await as("post", `/api/admin/sanctions/${USER_ID}/unban`, ADMIN, {})).status, 409);
   });
@@ -458,12 +471,17 @@ describe("Photo de profil : lecture locale du texte et des QR", () => {
 
   test("panne de la lecture automatique : photo acceptée, signalement photo_review", async () => {
     const { fn, reports } = mockProfile();
-    mock.method(photoScan, "scan", async () => ({ ok: false, error: "délai dépassé" }));
+    mock.method(photoScan, "scan", async () => ({ result: "ocr_failed", error: "délai dépassé" }));
     const photo = img.dataUri(img.toJpeg(img.plainBitmap()), "jpeg");
     const res = await as("put", "/api/auth/profile", NANNY, { photo });
     assert.equal(res.status, 200);
-    assert.equal(saved(fn).length, 1);
+    const [write] = saved(fn);
+    assert.equal(write.arguments[1].$set.photoStatus, "pending_review"); // cachée aux autres
+    assert.equal(write.arguments[1].$set.photoPrevious, ""); // ancienne photo gardée pour un refus
+    assert.equal(res.body.user.photoStatus, "pending_review");
+    assert.match(res.body.notice, /en vérification/);
     assert.equal(reports.mock.calls[0].arguments[0].kind, "photo_review");
+    assert.equal(fn.mock.calls.filter((c) => c.arguments[1].$inc).length, 0);
   });
 
   test("détection du texte lu : formes nettes seulement (pas de faux positifs sur le bruit)", () => {
@@ -488,6 +506,8 @@ describe("Réservations liées à une offre conclue : salaire de l'accord", () =
   const Booking = require("../models/Booking");
 
   test("création : prix et unité pris de l'offre, jamais du client", async () => {
+    require("../routes/bookingRoutes").bookingLimiter.reset();
+    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000c7", role: "nanny" }));
     mock.method(Offer, "findById", () => q({ _id: OFFER_ID, family: USER_ID, agreedPrice: 55000, agreedUnit: "day" }));
     const create = mock.method(Booking, "create", async (d) => ({ _id: "b1", ...d }));
     const res = await request(bookingApp()).post("/api/bookings").set("Authorization", `Bearer ${FAMILY}`)
@@ -498,8 +518,9 @@ describe("Réservations liées à une offre conclue : salaire de l'accord", () =
     assert.equal(new Booking({ familyId: USER_ID, providerId: USER_ID, serviceType: "nanny", city: "A", price: 1, pricingType: "day" }).validateSync()?.errors?.pricingType, undefined);
     // Offre d'une autre famille : refus
     mock.restoreAll();
+    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000c7", role: "nanny" }));
     mock.method(Offer, "findById", () => q({ _id: OFFER_ID, family: ADMIN_ID, agreedPrice: 55000 }));
-    const other = await request(bookingApp()).post("/api/bookings").set("Authorization", `Bearer ${FAMILY}`).send({ offerId: OFFER_ID, price: 1 });
+    const other = await request(bookingApp()).post("/api/bookings").set("Authorization", `Bearer ${FAMILY}`).send({ providerId: "64b0000000000000000000c7", city: "Abidjan", offerId: OFFER_ID, price: 1 });
     assert.equal(other.status, 404);
   });
 
@@ -523,5 +544,305 @@ describe("Connexion : mauvais profil", () => {
     const res = await request(app).post("/api/auth/login").send({ email: "aya@exemple.ci", password: "motdepasse1", role: "family" });
     assert.equal(res.status, 403);
     assert.equal(res.body.code, "wrong_role");
+  });
+});
+
+describe("Revue de sécurité : emails, liens et réseaux refusés (pas masqués)", () => {
+  afterEach(reset);
+  const EXAMPLES = [
+    "aya.kouassi at gmail dot com", "Mon insta c'est aya_k", "ayak@yahoo", "tiktok aya", "ayakouassi sur ig",
+    "ma page fb: Aya Kouassi", "kouassi.aya(chez)gmail", "aya.kouassi.ci",
+    // un masque collé à un identifiant (« _ », « . », chiffres)
+    "aya_k 0709102524", "0709102524.aya",
+    // nouveaux mots-clés et fautes de frappe
+    "linktr.ee/aya", "sur Threads : aya", "faceboook aya", "mon whatsaap",
+  ];
+
+  test("chaque exemple : refus du champ, rien de laissé en clair", () => {
+    for (const text of EXAMPLES) assert.deepEqual(screenContact(text), { value: undefined, masked: false, refused: true }, text);
+  });
+
+  test("profil : refus 400, tentative comptée, objet moderation avec l'alerte", async () => {
+    for (const bio of EXAMPLES) {
+      reset();
+      const fn = counter({});
+      mock.method(User, "findById", () => q({ _id: USER_ID, photo: "" }));
+      quiet();
+      const res = await as("put", "/api/auth/profile", NANNY, { bio });
+      assert.equal(res.status, 400, bio);
+      assert.match(res.body.errors.bio, /coordonnées/);
+      assert.equal(res.body.moderation.refused, true);
+      assert.equal(res.body.moderation.masked, false);
+      assert.ok(res.body.moderation.warning.startsWith(sanctions.ALERT));
+      assert.equal(fn.mock.callCount(), 1, "une seule écriture : le compteur");
+      assert.doesNotMatch(fn.mock.calls[0].arguments[1].$push.fraudLog.$each[0].excerpt, /gmail|yahoo|aya_k|\d{4}/);
+    }
+  });
+
+  test("affichage public : texte retiré s'il contient autre chose qu'un numéro", () => {
+    const { maskForDisplay } = require("../validators/contact");
+    assert.equal(maskForDisplay("Écrivez à aya.k@gmail.com"), "");
+    assert.equal(maskForDisplay("Appelez le 0709102524 svp"), "Appelez le ••• svp");
+  });
+});
+
+describe("Revue de sécurité : numéro réparti entre plusieurs champs", () => {
+  afterEach(reset);
+  test("profil : « 07 07 07 » + « 07 07 » (éléments, champs, ou avec le texte enregistré) → refus", async () => {
+    for (const [body, stored] of [
+      [{ skills: ["07 07 07", "07 07"] }, {}],
+      [{ bio: "Disponible 07 07 07", commune: "07 07" }, {}],
+      [{ commune: "07 07" }, { bio: "Disponible 07 07 07" }],
+    ]) {
+      reset();
+      const fn = counter({});
+      mock.method(User, "findById", () => q({ _id: USER_ID, photo: "", ...stored }));
+      quiet();
+      const res = await as("put", "/api/auth/profile", NANNY, body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(res.body.moderation.refused, true);
+      assert.equal(fn.mock.callCount(), 1);
+    }
+  });
+
+  test("offre modifiée : description enregistrée + nouvelle ville → refus", async () => {
+    const offer = { _id: OFFER_ID, family: USER_ID, status: "open", serviceType: "tutor", description: "Cours de maths, appelez 05 05 05", city: "Abidjan", subjects: [], async save() { throw new Error("ne doit pas être enregistrée"); } };
+    mock.method(Offer, "findById", async () => offer);
+    counter({});
+    quiet();
+    const res = await as("put", `/api/offers/${OFFER_ID}`, FAMILY, { city: "Cocody 05 05" });
+    assert.equal(res.status, 400, JSON.stringify(res.body));
+    assert.ok(res.body.errors.city);
+  });
+
+  test("texte normal avec des âges et des montants : accepté", async () => {
+    counter({});
+    mock.method(User, "findById", () => q({ _id: USER_ID, photo: "", bio: "Enfants de 2 à 10 ans" }));
+    mock.method(User, "findByIdAndUpdate", (id, u) => q({ _id: id, ...u.$set }));
+    const res = await as("put", "/api/auth/profile", NANNY, { skills: ["Cuisine"], commune: "Cocody", bio: "60 000 FCFA par mois, 8 ans d'expérience" });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  });
+});
+
+describe("Revue de sécurité : photos (taille, illisible, file, concurrence)", () => {
+  afterEach(reset);
+  // JPEG valide dont l'en-tête annonce 8000 × 5400 (≈ 170 Ko au lieu de plusieurs centaines de Mo décodés)
+  function hugeHeaderJpeg() {
+    const buf = Buffer.from(img.toJpeg(img.plainBitmap(64, 64)));
+    for (let i = 2; i < buf.length - 9; i += 1) {
+      if (buf[i] === 0xff && buf[i + 1] === 0xc0) { buf.writeUInt16BE(5400, i + 5); buf.writeUInt16BE(8000, i + 7); return buf; }
+    }
+    throw new Error("SOF introuvable");
+  }
+  const profile = () => {
+    const fn = counter({});
+    mock.method(User, "findById", () => q({ _id: USER_ID, photo: "" }));
+    quiet();
+    return fn;
+  };
+
+  test("dimensions lues dans l'en-tête : photo trop grande → 400, non comptée, rien décodé", async () => {
+    const fn = profile();
+    const res = await as("put", "/api/auth/profile", NANNY, { photo: img.dataUri(hugeHeaderJpeg(), "jpeg") });
+    assert.equal(res.status, 400);
+    assert.deepEqual([res.body.code, res.body.message], ["photo_too_large", "Photo trop grande : choisissez une image plus petite."]);
+    assert.equal(fn.mock.callCount(), 0);
+  });
+
+  test("image illisible → 400 « Image illisible. », non comptée", async () => {
+    const fn = profile();
+    const png = img.toPng(img.textBitmap("07 09 10 25 24")).subarray(0, 60); // en-tête valide, données coupées
+    for (const photo of [img.dataUri(png, "png"), `data:image/jpeg;base64,${Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46]).toString("base64")}`]) {
+      const res = await as("put", "/api/auth/profile", NANNY, { photo });
+      assert.equal(res.status, 400);
+      assert.deepEqual([res.body.code, res.body.message], ["photo_unreadable", "Image illisible."]);
+    }
+    assert.equal(fn.mock.callCount(), 0);
+  });
+
+  test("au plus 2 contrôles simultanés : le 3e → busy ; la route répond 503", async () => {
+    const buf = img.toPng(img.textBitmap("07 09 10 25 24"));
+    const results = await Promise.all([1, 2, 3].map(() => photoScan.scan(buf)));
+    assert.deepEqual(results.map((r) => r.result).sort(), ["busy", "contact", "contact"]);
+    profile();
+    mock.method(photoScan, "scan", async () => ({ result: "busy" }));
+    const res = await as("put", "/api/auth/profile", NANNY, { photo: img.dataUri(buf, "png") });
+    assert.equal(res.status, 503);
+    assert.deepEqual(res.body, { code: "busy", message: "Réessayez dans un instant." });
+  });
+
+  test("photo en vérification : jamais montrée aux autres", () => {
+    const { maskName, hidePendingPhoto } = require("../utils/names");
+    assert.equal(maskName({ firstName: "Aya", lastName: "K", photo: "data:x", photoStatus: "pending_review" }).photo, "");
+    assert.equal(hidePendingPhoto({ photo: "data:x", photoStatus: "ok" }).photo, "data:x");
+  });
+
+  test("Espace ISD : valider ou refuser une photo en vérification (ancienne rétablie)", async () => {
+    const doc = { _id: USER_ID, photo: "data:nouvelle", photoStatus: "pending_review", photoPrevious: "data:ancienne", async save() {} };
+    mock.method(User, "findById", (id) => (String(id) === ADMIN_ID ? q({ _id: ADMIN_ID, isAdmin: true }) : { select: async () => doc }));
+    const logs = mock.method(AdminLog, "create", async (d) => d);
+    const handled = mock.method(Report, "updateMany", async () => ({}));
+    const fn = counter({});
+    quiet();
+    let res = await as("post", `/api/admin/photos/${USER_ID}/reject`, ADMIN, { fraud: true });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(doc.photo, "data:ancienne");
+    assert.equal(doc.photoStatus, "ok");
+    assert.equal(logs.mock.calls[0].arguments[0].action, "photo_rejected");
+    assert.equal(handled.mock.calls[0].arguments[0].kind, "photo_review");
+    assert.equal(fn.mock.callCount(), 1, "refus pour coordonnées : tentative comptée");
+    assert.equal((await as("post", `/api/admin/photos/${USER_ID}/approve`, ADMIN, {})).status, 409);
+    Object.assign(doc, { photo: "data:nouvelle2", photoStatus: "pending_review", photoPrevious: "data:ancienne" });
+    res = await as("post", `/api/admin/photos/${USER_ID}/approve`, ADMIN, {});
+    assert.equal(res.status, 200);
+    assert.equal(doc.photo, "data:nouvelle2");
+    assert.equal(doc.photoStatus, "ok");
+    mock.method(User, "find", () => q([{ _id: USER_ID, photoStatus: "pending_review" }]));
+    assert.equal((await as("get", "/api/admin/photos", ADMIN)).body.users.length, 1);
+  });
+});
+
+describe("Revue de sécurité : réservations (ancien parcours)", () => {
+  afterEach(reset);
+  const bookingApp = () => {
+    const express = require("express");
+    const a = express();
+    a.use(express.json());
+    a.use("/api/bookings", require("../routes/bookingRoutes"));
+    return a;
+  };
+  const Booking = require("../models/Booking");
+  const PROVIDER = "64b0000000000000000000c7";
+  const post = (token, body) => request(bookingApp()).post("/api/bookings").set("Authorization", `Bearer ${token}`).send(body);
+
+  test("familles seulement, vrai prestataire actif, textes contrôlés et comptés", async () => {
+    require("../routes/bookingRoutes").bookingLimiter.reset();
+    const create = mock.method(Booking, "create", async (d) => ({ _id: "b1", ...d }));
+    const base = { providerId: PROVIDER, city: "Abidjan", price: 50000 };
+    assert.equal((await post(NANNY, base)).status, 403);
+    mock.method(User, "findById", () => q({ _id: PROVIDER, role: "family" }));
+    assert.equal((await post(FAMILY, base)).status, 400);
+    assert.equal((await post(FAMILY, { ...base, providerId: "x" })).status, 400);
+    mock.restoreAll();
+    mock.method(Booking, "create", create.mock.restore ? async (d) => ({ _id: "b1", ...d }) : create);
+    mock.method(User, "findById", () => q({ _id: PROVIDER, role: "nanny", banPending: true }));
+    assert.equal((await post(FAMILY, base)).status, 400, "compte en attente de bannissement");
+    mock.restoreAll();
+    const create2 = mock.method(Booking, "create", async (d) => ({ _id: "b1", ...d }));
+    mock.method(User, "findById", () => q({ _id: PROVIDER, role: "nanny" }));
+    counter({});
+    quiet();
+    let res = await post(FAMILY, { ...base, description: "Écrivez-moi : aya@gmail.com" });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.moderation.refused, true);
+    res = await post(FAMILY, { ...base, description: "Garde le soir, appelez le 0709102524" });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(create2.mock.calls[0].arguments[0].description, "Garde le soir, appelez le •••");
+    assert.equal(create2.mock.calls[0].arguments[0].serviceType, "nanny");
+    assert.equal(res.body.moderation.masked, true);
+  });
+});
+
+describe("Revue de sécurité : comptes fermés hors des recherches", () => {
+  afterEach(reset);
+  test("recherche des familles, vitrine publique et proposition directe excluent bannis et ban_pending", async () => {
+    let filter;
+    mock.method(User, "find", (f) => { filter = f; return q([]); });
+    const nannies = express => request(app).get("/api/nannies?city=Abidjan").set("Authorization", `Bearer ${FAMILY}`);
+    assert.equal((await nannies()).status, 200);
+    assert.equal(filter.bannedAt, null);
+    assert.deepEqual(filter.banPending, { $ne: true });
+    require("../routes/publicRoutes").clearCache();
+    mock.method(User, "countDocuments", async () => 0);
+    await request(app).get("/api/public/providers");
+    assert.equal(filter.bannedAt, null);
+    assert.deepEqual(filter.banPending, { $ne: true });
+    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000c7", role: "nanny", bannedAt: new Date() }));
+    const create = mock.method(Offer, "create", async (d) => d);
+    const res = await as("post", "/api/offers", FAMILY, { serviceType: "nanny", description: "Garde de deux enfants le soir", duration: "long", city: "Abidjan", targetProvider: "64b0000000000000000000c7" });
+    assert.equal(res.status, 400);
+    assert.ok(res.body.errors.targetProvider);
+    assert.equal(create.mock.callCount(), 0);
+  });
+});
+
+describe("Revue de sécurité : liste d'interdiction et configuration", () => {
+  afterEach(reset);
+  test("normalisation renforcée : NFKC, point final du domaine, alias Yahoo", () => {
+    assert.equal(blocklist.normalizeEmail("ａｙａ@gmail.com."), "aya@gmail.com");
+    assert.equal(blocklist.normalizeEmail("aya-pro@yahoo.fr"), "aya@yahoo.fr");
+    assert.equal(blocklist.normalizePhone("０７ １２ ３４ ５６ ７８"), "0712345678");
+  });
+
+  test("bannissement : historique des téléphones bloqué aussi, sockets coupés", async () => {
+    const old = blocklist.entriesFor({ phone: "0505050505" })[0];
+    const doc = { _id: USER_ID, phone: "+2250712345678", email: "aya@gmail.com", isAdmin: false, banPending: true, bannedAt: null,
+      identityHashes: [{ kind: "phone", hash: old.hash, at: new Date() }], async save() {}, toObject() { return { ...this }; } };
+    mock.method(User, "findById", (id) => (String(id) === ADMIN_ID ? q({ _id: ADMIN_ID, isAdmin: true }) : { select: async () => doc }));
+    mock.method(AdminLog, "create", async (d) => d);
+    mock.method(Report, "updateMany", async () => ({}));
+    const stored = [];
+    mock.method(Blocklist, "updateOne", async (f) => { stored.push(f.hash); return {}; });
+    const cut = [];
+    app.set("io", { in: (room) => ({ disconnectSockets: (close) => cut.push([room, close]) }), to: () => ({ emit() {} }) });
+    const res = await as("post", `/api/admin/sanctions/${USER_ID}/ban`, ADMIN, {});
+    app.set("io", undefined);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(stored.length, 3);
+    assert.ok(stored.includes(old.hash));
+    assert.deepEqual(cut, [[`user:${USER_ID}`, true]]);
+    assert.equal(res.body.user.identityHashes, undefined);
+  });
+
+  test("changement de téléphone : l'ancien est gardé en HMAC", async () => {
+    mock.method(User, "findById", () => q({ _id: USER_ID, phone: "+2250505050505", photo: "" }));
+    mock.method(Blocklist, "exists", async () => null);
+    const fn = mock.method(User, "findByIdAndUpdate", (id, u) => q({ _id: id, ...u.$set }));
+    const res = await as("put", "/api/auth/profile", FAMILY, { phone: "07 12 34 56 78" });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const push = fn.mock.calls[0].arguments[1].$push.identityHashes.$each;
+    assert.equal(push[0].hash, blocklist.entriesFor({ phone: "0505050505" })[0].hash);
+    assert.equal(res.body.user.identityHashes, undefined);
+  });
+
+  test("production : BLOCKLIST_SECRET obligatoire (32 octets)", () => {
+    const { checkEnv } = require("../config/env");
+    const saved = { NODE_ENV: process.env.NODE_ENV, BLOCKLIST_SECRET: process.env.BLOCKLIST_SECRET };
+    process.env.NODE_ENV = "production";
+    delete process.env.BLOCKLIST_SECRET;
+    assert.ok(checkEnv().some((p) => p.startsWith("BLOCKLIST_SECRET")));
+    assert.throws(() => blocklist.entriesFor({ phone: "0712345678" }), /BLOCKLIST_SECRET/);
+    process.env.BLOCKLIST_SECRET = "x".repeat(32);
+    assert.ok(!checkEnv().some((p) => p.startsWith("BLOCKLIST_SECRET")));
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  });
+});
+
+describe("Revue de sécurité : facture", () => {
+  afterEach(reset);
+  const inv = (extra = {}) => ({
+    _id: "64b0000000000000000000f7", offerId: OFFER_ID, family: USER_ID, provider: ADMIN_ID, reference: "ISD-J9ZAQL",
+    status: "pending", amount: 6000, breakdown: { agreedPrice: 60000, unit: "month", kind: "percent", rate: 0.2 }, declaration: {}, gateway: {},
+    saves: 0, async save() { this.saves += 1; }, ...extra,
+  });
+  test("barème et date de l'offre de lancement : ceux de la facture d'origine", async () => {
+    mock.method(Offer, "findById", () => q({ agreedPrice: 55000, agreedUnit: "month", duration: "long" }));
+    mock.method(ChatSession, "findOne", async () => null);
+    const after = await payment.refreshInvoice(inv({ createdAt: new Date("2027-06-01T00:00:00Z") })); // après la fin de l'offre de lancement
+    assert.equal(after.breakdown.discount, 0);
+    assert.equal(after.amount, 11000);
+    const during = await payment.refreshInvoice(inv({ createdAt: new Date("2026-11-01T00:00:00Z"), breakdown: { agreedPrice: 60000, unit: "month", kind: "percent", rate: 0.15 } }));
+    assert.equal(during.breakdown.rate, 0.15);
+    assert.equal(during.amount, computeFee({ agreedPrice: 55000, unit: "month", duration: "long" }, { ...DEFAULT_PRICING, rate: 0.15 }, new Date("2026-11-01")).amount);
+  });
+
+  test("lecture par le prestataire : jamais d'écriture", async () => {
+    const i = inv();
+    mock.method(Invoice, "findOne", async () => i);
+    mock.method(Offer, "findById", () => q({ agreedPrice: 55000, agreedUnit: "month", duration: "long" }));
+    const res = await as("get", `/api/payments/${OFFER_ID}`, tokenFor(ADMIN_ID, "nanny"));
+    assert.equal(res.status, 200);
+    assert.equal(i.saves, 0);
+    assert.equal(res.body.invoice.amount, 6000);
   });
 });

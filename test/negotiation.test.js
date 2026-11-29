@@ -698,9 +698,9 @@ describe("Revue de sécurité : négociation", () => {
     const offer = fakeOffer();
     setup(offer);
     const strikes = mock.method(User, "findByIdAndUpdate", () => ({ select() { return this; }, lean: async () => ({ fraudAttempts: 1, contactStrikes: 1 }) }));
-    const res = await as("post", `/api/offers/${OFFER_ID}/apply`, NANNY1, { message: "Mon WhatsApp : 0712345678" });
+    const res = await as("post", `/api/offers/${OFFER_ID}/apply`, NANNY1, { message: "Appelez-moi au 0712345678 merci" });
     assert.equal(res.status, 201);
-    assert.equal(offer.applications.at(-1).message, "Mon •••");
+    assert.equal(offer.applications.at(-1).message, "Appelez-moi au ••• merci");
     assert.equal(res.body.moderation.attempts, 1);
     assert.match(res.body.moderation.warning, /Avertissement 1\/3$/);
     assert.deepEqual(strikes.mock.calls[0].arguments[1].$inc, { fraudAttempts: 1, contactStrikes: 1 });

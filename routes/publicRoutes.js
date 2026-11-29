@@ -8,7 +8,7 @@ const User = require("../models/User");
 const MissionReview = require("../models/MissionReview");
 const { shortName } = require("../services/reviews");
 const { getPricing, launchActive } = require("../services/pricing");
-const { containsChatContact, maskContacts, onlyMasks } = require("../validators/contact");
+const { containsChatContact, maskForDisplay: maskContacts, onlyMasks } = require("../validators/contact");
 const { recordVisit } = require("../services/audience");
 const { contactInfo } = require("./supportRoutes");
 
@@ -51,7 +51,7 @@ function publicProfile(u) {
     skills: (u.skills || []).filter((s) => !containsChatContact(s)).slice(0, 4),
     pricingType: u.pricingType || null,
     pricingAmount: Number(u.pricingAmount) || null,
-    photo: u.photoPublic && u.photoUpdatedAt ? `/api/public/providers/${u._id}/photo?v=${new Date(u.photoUpdatedAt).getTime().toString(36)}` : null,
+    photo: u.photoPublic && u.photoUpdatedAt && u.photoStatus !== "pending_review" ? `/api/public/providers/${u._id}/photo?v=${new Date(u.photoUpdatedAt).getTime().toString(36)}` : null,
     rating: Number(u.rating) || 0,
     reviewCount: Number(u.reviewCount) || 0,
     available: (u.availability || "available") === "available",
@@ -62,7 +62,8 @@ function publicProfile(u) {
 }
 
 const providerFilter = (service, commune) => {
-  const f = { role: { $in: service ? [service] : SERVICES } };
+  // Comptes fermés ou en attente de décision (anti-fraude) : jamais montrés.
+  const f = { role: { $in: service ? [service] : SERVICES }, bannedAt: null, banPending: { $ne: true } };
   if (commune) f.commune = new RegExp(`^${escapeRegex(commune)}$`, "i");
   return f;
 };
@@ -76,7 +77,7 @@ router.get("/providers", async (req, res) => {
       const filter = providerFilter(service, commune);
       const [list, total] = await Promise.all([
         User.find(filter)
-          .select("firstName lastName role serviceType commune city subjects skills pricingType pricingAmount rating reviewCount availability isVerified bio createdAt photoPublic photoUpdatedAt")
+          .select("firstName lastName role serviceType commune city subjects skills pricingType pricingAmount rating reviewCount availability isVerified bio createdAt photoPublic photoUpdatedAt photoStatus")
           .sort({ isVerified: -1, rating: -1, updatedAt: -1 })
           .limit(limit)
           .lean(),
@@ -97,7 +98,7 @@ router.get("/providers", async (req, res) => {
 router.get("/providers/:id/photo", async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).end();
-    const u = await User.findOne({ _id: req.params.id, role: { $in: SERVICES }, photoPublic: true }).select("photo").lean();
+    const u = await User.findOne({ _id: req.params.id, role: { $in: SERVICES }, photoPublic: true, photoStatus: { $ne: "pending_review" }, bannedAt: null, banPending: { $ne: true } }).select("photo").lean();
     const m = u && /^data:image\/(jpeg|png);base64,(.+)$/.exec(u.photo || "");
     if (!m) return res.status(404).end();
     res.set({ "Content-Type": `image/${m[1]}`, "Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff" });

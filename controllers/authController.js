@@ -5,7 +5,7 @@ const throttle = require("../services/loginThrottle");
 const twoFactor = require("../services/twoFactor");
 const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
-const { readText, readList, newContactReport, containsContact, CONTACT_MESSAGE } = require("../validators/profile");
+const { readText, readList, readName, readPhone, newContactReport, checkSplitContact } = require("../validators/profile");
 
 // Durée des sessions : 7 jours pour l'app, 12 h pour l'Espace ISD (droits d'administration).
 const SESSION = "7d";
@@ -28,7 +28,6 @@ exports.register = async (req, res) => {
       role,
       phone,
       city,
-      serviceType,
       pricingType,
       pricingAmount,
       subjects,
@@ -36,49 +35,50 @@ exports.register = async (req, res) => {
     } = req.body;
 
     // ===== Validation détaillée par champ =====
+    // Mêmes lecteurs que la modification du profil (validators/profile.js) : noms (lettres, pas de
+    // coordonnées), téléphone ivoirien normalisé (+225…), ville / commune / matières (numéros masqués,
+    // autres coordonnées refusées). La tentative est comptée une fois le compte créé.
     const errors = {};
+    const contact = newContactReport();
+    const str = (v) => typeof v === "string";
 
-    if (!firstName || !firstName.trim()) errors.firstName = "Le prénom est obligatoire";
-    if (!lastName || !lastName.trim()) errors.lastName = "Le nom est obligatoire";
-    if (!email || !email.trim()) {
+    if (!["family", "nanny", "tutor"].includes(role)) errors.role = "Profil invalide";
+    const cleanFirst = str(firstName) && firstName.trim() ? readName(firstName, "firstName", "Le prénom", errors, contact) : undefined;
+    if (!str(firstName) || !firstName.trim()) errors.firstName = "Le prénom est obligatoire";
+    const cleanLast = str(lastName) && lastName.trim() ? readName(lastName, "lastName", "Le nom", errors, contact) : undefined;
+    if (!str(lastName) || !lastName.trim()) errors.lastName = "Le nom est obligatoire";
+    if (!str(email) || !email.trim()) {
       errors.email = "L'email est obligatoire";
     } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       errors.email = "Format d'email invalide";
     }
     if (!password) {
       errors.password = "Le mot de passe est obligatoire";
-    } else if (password.length < 8) {
+    } else if (!str(password) || password.length < 8) {
       errors.password = "Le mot de passe doit contenir au moins 8 caractères";
     }
-    if (!phone || !phone.trim()) errors.phone = "Le téléphone est obligatoire";
-    if (!city || !city.trim()) errors.city = "La ville est obligatoire";
-
-    // Coordonnées : nom et prénom refusés ; ville, commune et matières masquées (« ••• »),
-    // ou refusées si un déguisement subsiste. La tentative est comptée une fois le compte créé.
-    const contact = newContactReport();
-    if (!errors.firstName && containsContact(firstName)) errors.firstName = CONTACT_MESSAGE;
-    if (!errors.lastName && containsContact(lastName)) errors.lastName = CONTACT_MESSAGE;
+    let cleanPhone;
+    if (!str(phone) || !phone.trim()) errors.phone = "Le téléphone est obligatoire";
+    else cleanPhone = readPhone(phone, errors);
     let cleanCity;
+    if (!str(city) || !city.trim()) errors.city = "La ville est obligatoire";
+    else cleanCity = readText(city, { field: "city", min: 2, max: 60, label: "La ville", errors, contact });
     let cleanCommune = "";
-    let cleanSubjects = [];
-    if (!errors.city) cleanCity = readText(city, { field: "city", min: 2, max: 60, label: "La ville", errors, contact });
     if (commune !== undefined && commune !== null && commune !== "") {
       cleanCommune = readText(commune, { field: "commune", min: 0, max: 60, label: "La commune", errors, contact });
     }
+    let cleanSubjects = [];
     if (role === "tutor" && subjects !== undefined && subjects !== null) {
       cleanSubjects = readList(subjects, { field: "subjects", label: "Matières", errors, contact });
     }
+    // Numéro réparti entre ville, commune et matières : refus.
+    checkSplitContact({ data: { city: cleanCity, commune: cleanCommune || undefined, subjects: cleanSubjects }, stored: null, fields: ["city", "commune", "subjects"], errors, contact });
 
     if (Object.keys(errors).length > 0) {
       return res.status(400).json({
         message: "Merci de corriger les champs en surbrillance",
         errors,
       });
-    }
-
-    // Téléphone ou email d'un compte fermé (liste d'interdiction, valeurs normalisées).
-    if (await blocklist.isBlocked({ phone, email })) {
-      return res.status(403).json({ code: "blocked_identity", message: blocklist.BLOCKED_MESSAGE });
     }
 
     const normalizedEmail = email.toLowerCase().trim();
@@ -91,18 +91,24 @@ exports.register = async (req, res) => {
       });
     }
 
+    // Téléphone ou email d'un compte fermé (liste d'interdiction, valeurs normalisées) : message neutre.
+    if (await blocklist.isBlocked({ phone: cleanPhone, email: normalizedEmail })) {
+      return res.status(403).json({ code: "blocked_identity", message: blocklist.BLOCKED_MESSAGE });
+    }
+
     const hashed = await bcrypt.hash(password, 10);
 
     const user = await User.create({
-      firstName,
-      lastName,
+      firstName: cleanFirst,
+      lastName: cleanLast,
       email: normalizedEmail,
       password: hashed,
       role,
-      phone,
+      phone: cleanPhone,
       city: cleanCity,
       commune: cleanCommune || "",
-      ...(role !== "family" && { serviceType, pricingType, pricingAmount }),
+      // Prestataire : le type de service est toujours celui du profil (jamais celui envoyé par l'app).
+      ...(role !== "family" && { serviceType: role, pricingType, pricingAmount }),
       ...(role === "tutor" && { subjects: cleanSubjects || [] }),
       isProfileCompleted: false,
     });

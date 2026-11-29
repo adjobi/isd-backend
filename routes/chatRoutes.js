@@ -9,10 +9,10 @@ const { ChatMessage, ChatSession } = require("../models/Chat");
 const Offer = require("../models/Offer");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
-const { containsChatContact, messageDigits, phoneAcrossMessages, hasContactIntent } = require("../validators/contact");
+const { containsChatContact, messageDigits, phoneAcrossMessages, hasContactIntent, maskForDisplay } = require("../validators/contact");
 const sanctions = require("../services/sanctions");
 const restricted = require("../middleware/restriction");
-const { maskName } = require("../utils/names");
+const { maskName, hidePendingPhoto } = require("../utils/names");
 const { encrypt } = require("../utils/crypto");
 const chat = require("../services/chat");
 const payment = require("../services/payment");
@@ -29,7 +29,7 @@ const chatLimiter = require("../middleware/rateLimit")({
 });
 const REMINDER = "Petit rappel ISD : le téléphone, l'email et les réseaux sociaux s'échangent automatiquement après le paiement de la facture ISD. Merci de ne pas les écrire ici.";
 const START_DATE_MAX_DAYS = 180;
-const PUBLIC_USER_FIELDS = "firstName lastName photo role city commune availability";
+const PUBLIC_USER_FIELDS = "firstName lastName photo photoStatus role city commune availability";
 
 for (const name of ["offerId", "sessionId"]) {
   router.param(name, (req, res, next, id) => {
@@ -138,7 +138,7 @@ function offerView(offer, session) {
   if (!offer) return null;
   const mine = chat.idOf(offer.acceptedProvider) === chat.idOf(session.providerId);
   return {
-    _id: offer._id, description: offer.description, serviceType: offer.serviceType, city: offer.city,
+    _id: offer._id, description: maskForDisplay(offer.description), serviceType: offer.serviceType, city: maskForDisplay(offer.city),
     duration: offer.duration, subjects: offer.subjects || [], price: offer.price || 0,
     status: offer.status, isDirectOffer: !!offer.targetProvider,
     agreedPrice: mine ? offer.agreedPrice ?? null : null,
@@ -164,7 +164,7 @@ router.get("/", auth, async (req, res) => {
     const list = await Promise.all(sessions.map(async (s) => {
       const role = chat.participantRole(s, me);
       const otherId = role === "family" ? s.providerId : s.familyId;
-      const hide = (u) => (s.isPaid ? u : maskName(u));
+      const hide = (u) => (s.isPaid ? hidePendingPhoto(u) : maskName(u));
       const [other, offer, last, unread] = await Promise.all([
         User.findById(otherId).select(PUBLIC_USER_FIELDS).lean(),
         Offer.findById(s.offerId).select(OFFER_FIELDS).lean(),
@@ -208,7 +208,7 @@ router.get(["/sessions/:sessionId", "/:offerId"], auth, async (req, res) => {
       session: chat.publicSession(session),
       role,
       // Avant paiement : prénom et initiale du nom seulement
-      other: session.isPaid ? other : maskName(other),
+      other: session.isPaid ? hidePendingPhoto(other) : maskName(other),
       offer: offerView(offer, session),
       application: applicationOf(offer, session),
       messages: messages.map(chat.publicMessage),

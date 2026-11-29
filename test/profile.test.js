@@ -16,8 +16,12 @@ const JPEG = `data:image/jpeg;base64,${Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0
 const PNG = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]).toString("base64")}`;
 
 // Imite findByIdAndUpdate().select().lean() et mémorise la mise à jour reçue.
+// Photos de ces tests : en-têtes minimaux (pas de vraies images) → contrôle simulé « propre ».
+// La lecture réelle des photos est testée dans test/antifraude.test.js.
+const photoScan = require("../services/photoScan");
 const mockUpdate = () => {
   const seen = {};
+  mock.method(photoScan, "scan", async () => ({ result: "clean" }));
   // Profil actuel (relu si nom ou photo changent) et demandes de vérification (voir test/identity.test.js)
   mock.method(User, "updateOne", async () => ({ modifiedCount: 0 }));
   mock.method(User, "findById", () => { const q = { select: () => q, lean: async () => ({ _id: ID, firstName: "Ancien", lastName: "Nom", isVerified: false, photo: "" }) }; return q; });
@@ -97,13 +101,11 @@ describe("PUT /api/auth/profile", () => {
 
   test("masque les coordonnées dans les textes publics, enregistre le reste et compte 1 tentative", async () => {
     const { fn } = mockUpdate();
+    // Seuls les numéros sont masqués (emails, liens, réseaux : refus, voir le test suivant).
     const cases = [
       [{ bio: "Appelez-moi au 07 12 34 56 78" }, "bio", "Appelez-moi au •••"],
-      [{ bio: "Écrivez à aya.k@gmail.com" }, "bio", "Écrivez à •••"],
-      [{ bio: "Retrouvez-moi sur WhatsApp" }, "bio", "Retrouvez-moi sur •••"],
-      [{ bio: "Mon profil : www.aya-nounou.ci" }, "bio", "Mon profil : •••"],
-      [{ bio: "Insta @aya_nounou" }, "bio", "••• •••"],
-      [{ skills: ["Cuisine", "facebook aya"] }, "skills", ["Cuisine", "••• aya"]],
+      [{ bio: "Disponible, joignable au +225 05 01 02 03 04 le soir" }, "bio", "Disponible, joignable au ••• le soir"],
+      [{ skills: ["Cuisine", "0701020304"] }, "skills", ["Cuisine"]],
     ];
     for (const [body, field, expected] of cases) {
       fn.mock.resetCalls();
@@ -121,7 +123,11 @@ describe("PUT /api/auth/profile", () => {
 
   test("coordonnées déguisées (non localisables) et nom avec coordonnées : refus 400", async () => {
     const { fn } = mockUpdate();
-    for (const body of [{ bio: "Mon numéro : 07a12b34c56d78" }, { firstName: "Aya whatsapp" }, { skills: ["w h a t s a p p"] }]) {
+    for (const body of [
+      { bio: "Mon numéro : 07a12b34c56d78" }, { firstName: "Aya whatsapp" }, { skills: ["w h a t s a p p"] },
+      { bio: "Écrivez à aya.k@gmail.com" }, { bio: "Retrouvez-moi sur WhatsApp" }, { bio: "Mon profil : www.aya-nounou.ci" },
+      { bio: "Insta @aya_nounou" }, { skills: ["Cuisine", "facebook aya"] },
+    ]) {
       fn.mock.resetCalls();
       const res = await put(NANNY, body);
       assert.equal(res.status, 400, JSON.stringify(body));

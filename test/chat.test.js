@@ -102,6 +102,18 @@ describe("Accès au chat", () => {
     assert.equal(created.length, 0);
   });
 
+  test("offre vue dans le chat : description et ville masquées ; photo en vérification cachée", async () => {
+    setup(fakeSession({ isPaid: true }));
+    mock.method(ChatMessage, "find", () => q([]));
+    mock.method(User, "findById", () => q({ firstName: "Aya", lastName: "Kouadio", photo: "data:x", photoStatus: "pending_review" }));
+    mock.method(Offer, "findById", () => q({ description: "Garde le soir, appelez le 0701020304", city: "Cocody aya@gmail.com" }));
+    const res = await as("get", S, NANNY);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.offer.description, "Garde le soir, appelez le •••");
+    assert.equal(res.body.offer.city, "");
+    assert.equal(res.body.other.photo, "");
+  });
+
   test("un participant lit seulement les messages qui lui sont visibles, sans contenu original", async () => {
     setup(fakeSession());
     let filter;

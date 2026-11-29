@@ -8,16 +8,18 @@ const Notification = require("../models/Notification");
 const { ChatMessage } = require("../models/Chat");
 const { PUBLIC_PROVIDER_FIELDS } = require("../controllers/nannyController");
 const { validateOffer, readAmount, readMessage, MAX_COUNTERS } = require("../validators/offer");
+const { checkSplitContact } = require("../validators/profile");
+const OFFER_TEXT_FIELDS = ["description", "city", "subjects"];
 const chat = require("../services/chat");
 const apps = require("../services/applications");
 const sanctions = require("../services/sanctions");
 const restricted = require("../middleware/restriction");
-const { maskName } = require("../utils/names");
-const { maskContacts } = require("../validators/contact");
+const { maskName, hidePendingPhoto } = require("../utils/names");
+const { maskForDisplay: maskContacts } = require("../validators/contact");
 const rateLimit = require("../middleware/rateLimit");
 
 // Champs d'une famille visibles par les prestataires : jamais de téléphone ni d'email.
-const PUBLIC_FAMILY_FIELDS = "firstName lastName city commune photo";
+const PUBLIC_FAMILY_FIELDS = "firstName lastName city commune photo photoStatus";
 const PROVIDER_FIELDS = Array.isArray(PUBLIC_PROVIDER_FIELDS) ? PUBLIC_PROVIDER_FIELDS.join(" ") : PUBLIC_PROVIDER_FIELDS;
 
 // ================================
@@ -96,7 +98,7 @@ function serializeForProvider(offer, userId) {
     description: maskContacts(rest.description),
     city: maskContacts(rest.city),
     subjects: Array.isArray(rest.subjects) ? rest.subjects.map(maskContacts) : rest.subjects,
-    family: paidFor(o, userId) ? o.family : maskName(o.family),
+    family: paidFor(o, userId) ? hidePendingPhoto(o.family) : maskName(o.family),
     agreedPrice: isMine ? o.agreedPrice : null,
     agreedUnit: isMine ? o.agreedUnit || null : null,
     isDirectOffer: !!o.targetProvider,
@@ -113,7 +115,7 @@ function serializeForFamily(offer) {
     applications: (o.applications || []).map((a) => {
       const s = apps.serializeApplication(a);
       s.message = maskContacts(s.message);
-      return paidFor(o, idOf(a.provider)) ? s : { ...s, provider: maskName(s.provider) };
+      return paidFor(o, idOf(a.provider)) ? { ...s, provider: hidePendingPhoto(s.provider) } : { ...s, provider: maskName(s.provider) };
     }),
     activeDiscussions: apps.activeCount(o),
     maxDiscussions: apps.MAX_ACTIVE_DISCUSSIONS,
@@ -290,6 +292,7 @@ router.post("/", auth, restricted, offerWriteLimiter, async (req, res) => {
   try {
     if (!familyOnly(req, res)) return undefined;
     const { data, errors, contact } = validateOffer(req.body);
+    checkSplitContact({ data, stored: null, fields: OFFER_TEXT_FIELDS, errors, contact });
     const moderation = await sanctions.moderate(req.user.id, contact, "offer");
     const { targetProvider } = req.body || {};
     let provider = null;
@@ -298,8 +301,9 @@ router.post("/", auth, restricted, offerWriteLimiter, async (req, res) => {
       if (wait) return tooMany(res, directOfferLimiter, wait);
       if (!mongoose.isValidObjectId(targetProvider)) errors.targetProvider = "Prestataire invalide";
       else {
-        provider = await User.findById(targetProvider).select("role availability pricingAmount").lean();
-        if (!provider || !isProviderRole(provider.role)) errors.targetProvider = "Prestataire introuvable";
+        provider = await User.findById(targetProvider).select("role availability pricingAmount bannedAt banPending").lean();
+        // Compte fermé ou en attente de décision (anti-fraude) : jamais proposé.
+        if (!provider || !isProviderRole(provider.role) || provider.bannedAt || provider.banPending) errors.targetProvider = "Prestataire introuvable";
         else if (data.serviceType && provider.role !== data.serviceType) errors.targetProvider = "Ce prestataire ne propose pas ce service";
         else if (["away", "holiday"].includes(provider.availability)) {
           return res.status(409).json({ message: "Ce prestataire est indisponible pour le moment (congé ou vacances)." });
@@ -404,6 +408,7 @@ router.put("/:id", auth, restricted, offerWriteLimiter, async (req, res) => {
     if (offer.status === "closed") return res.status(400).json({ message: "Impossible de modifier une offre fermée" });
     if (offer.targetProvider) return res.status(400).json({ message: "Une proposition directe se discute avec le prestataire dans la discussion" });
     const { data, errors, contact } = validateOffer(req.body, { partial: true, serviceType: offer.serviceType });
+    checkSplitContact({ data, stored: offer, fields: OFFER_TEXT_FIELDS, errors, contact });
     const moderation = await sanctions.moderate(req.user.id, contact, "offer");
     if (Object.keys(errors).length) {
       return res.status(400).json({ message: "Merci de corriger les champs en surbrillance", errors, ...(moderation ? { moderation } : {}) });

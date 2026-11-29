@@ -28,6 +28,7 @@ function hasForeignContact(text) {
 const CONTACT_REFUSED = "Texte refusé : il contient des coordonnées (téléphone, email, lien ou réseau social). Seules celles d'ISD sont permises.";
 const { refreshProviderRating } = require("../services/reviews");
 const { REASON_LABELS, stateOf } = require("../services/engagement");
+const { calendarArchive } = require("../services/calendar/archive");
 const chat = require("../services/chat");
 const payment = require("../services/payment");
 const { getPricing, validatePricing, launchActive } = require("../services/pricing");
@@ -666,6 +667,8 @@ router.get("/contracts/:offerId", async (req, res) => {
       invoice: { _id: invoice._id, reference: invoice.reference, amount: invoice.amount, status: invoice.status, paidAt: invoice.paidAt, guaranteeUntil: invoice.guaranteeUntil, guaranteeUsedAt: invoice.guaranteeUsedAt },
       contract: contract ? { ...contract, state: stateOf(contract), termination: t ? { ...t, reasonLabel: REASON_LABELS[t.reason] || "" } : null } : null,
       family, provider,
+      // Archives du calendrier de mission (jamais la fiche enfant).
+      calendar: contract ? await calendarArchive(contract) : null,
     });
   } catch (err) {
     return serverError(res, err);

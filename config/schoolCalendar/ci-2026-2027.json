@@ -1,0 +1,18 @@
+{
+  "version": "ci-2026-2027.1",
+  "schoolYear": "2026-2027",
+  "country": "CI",
+  "indicative": true,
+  "notice": "Dates indicatives, à vérifier auprès de l'établissement et du ministère de l'Éducation nationale. Mises à jour chaque année.",
+  "updatedAt": "2026-11-29",
+  "events": [
+    { "key": "rentree", "label": "Rentrée scolaire", "kind": "rentree", "from": "2026-09-07", "to": "2026-09-07" },
+    { "key": "noel", "label": "Congés de Noël", "kind": "vacances", "from": "2026-12-19", "to": "2027-01-04" },
+    { "key": "fevrier", "label": "Congés de février", "kind": "vacances", "from": "2027-02-13", "to": "2027-02-21" },
+    { "key": "paques", "label": "Congés de Pâques", "kind": "vacances", "from": "2027-03-27", "to": "2027-04-11" },
+    { "key": "cepe", "label": "Examen du CEPE", "kind": "examen", "from": "2027-05-25", "to": "2027-05-27" },
+    { "key": "bepc", "label": "Examen du BEPC", "kind": "examen", "from": "2027-06-07", "to": "2027-06-11" },
+    { "key": "bac", "label": "Baccalauréat (écrit)", "kind": "examen", "from": "2027-06-21", "to": "2027-06-25" },
+    { "key": "fin_annee", "label": "Vacances de fin d'année", "kind": "fin", "from": "2027-07-03", "to": "2027-09-05" }
+  ]
+}

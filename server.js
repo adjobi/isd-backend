@@ -109,6 +109,8 @@ app.use("/api/support", require("./routes/supportRoutes"));
 app.use("/api/identity", require("./routes/identityRoutes"));
 app.use("/api/public", publicRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/missions", require("./routes/missionRoutes"));
+app.use("/api/calendar", require("./routes/calendarRoutes"));
 
 // =====================
 // TEST ROUTES
@@ -139,4 +141,6 @@ server.listen(PORT, () => {
   // Lecture locale des photos de profil (tesseract.js, données embarquées) : préchargée pour
   // que la première photo n'attende pas l'initialisation.
   if (process.env.NODE_ENV !== "test") require("./services/photoScan").warmUp();
+  // Calendrier de mission : rappels, récapitulatif du matin, purge des fiches enfant (jamais en test).
+  require("./services/calendar/scheduler").start(io);
 });

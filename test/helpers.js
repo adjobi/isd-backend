@@ -26,6 +26,8 @@ const buildApp = () => {
   app.use("/api/identity", require("../routes/identityRoutes"));
   app.use("/api/public", require("../routes/publicRoutes"));
   app.use("/api/admin", require("../routes/adminRoutes"));
+  app.use("/api/missions", require("../routes/missionRoutes"));
+  app.use("/api/calendar", require("../routes/calendarRoutes"));
   app.use(bodyErrorHandler);
   return app;
 };

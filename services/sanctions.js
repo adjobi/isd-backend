@@ -22,6 +22,8 @@ const EXCERPT_MAX = 160;
 
 const ALERT = "⚠️ Coordonnées masquées. Partager un numéro, un email ou un réseau social avant le paiement de la facture ISD est interdit. Les tentatives de fraude sont sévèrement punies : vous risquez d'être banni de l'application.";
 const ALERT_REFUSED = "⚠️ Contenu refusé. Partager un numéro, un email ou un réseau social avant le paiement de la facture ISD est interdit. Les tentatives de fraude sont sévèrement punies : vous risquez d'être banni de l'application.";
+// Chaîne suspecte dans le chat sans numéro reconstitué : chiffres masqués, alerte, rien compté.
+const ALERT_CHAIN = "⚠️ Par sécurité, les chiffres qui suivent un début de numéro sont masqués. Partager un numéro avant le paiement de la facture ISD est interdit et sévèrement puni.";
 const BANNED_MESSAGE = "Ce compte a été fermé pour non-respect des règles d'ISD.";
 const SOURCE_LABELS = {
   chat: "message dans une discussion",
@@ -227,7 +229,7 @@ async function moderate(userId, contact, source, errors = null) {
 
 module.exports = {
   moderate,
-  ALERT, ALERT_REFUSED, BANNED_MESSAGE, SOURCE_LABELS, ATTEMPTS_PER_SANCTION, RESTRICT_MS, BAN_LEVEL, STRIKE_ALERT, LOG_MAX,
+  ALERT, ALERT_REFUSED, ALERT_CHAIN, BANNED_MESSAGE, SOURCE_LABELS, ATTEMPTS_PER_SANCTION, RESTRICT_MS, BAN_LEVEL, STRIKE_ALERT, LOG_MAX,
   recordAttempt, moderationPayload, restrictionOf, publicSanction, sanctionFor, warningFor, safeExcerpt, formatDate,
   loadStatus, getStatus, invalidate, clearCache,
 };

@@ -9,7 +9,7 @@ const { ChatMessage, ChatSession } = require("../models/Chat");
 const Offer = require("../models/Offer");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
-const { containsChatContact, chatFragment, chatPhoneAcross, hasContactIntent, maskForDisplay } = require("../validators/contact");
+const { containsChatContact, chatFragment, chatPhoneAcross, hasContactIntent, maskForDisplay, chainStart, chainDigits, chainComplete, maskNumericTokens } = require("../validators/contact");
 const sanctions = require("../services/sanctions");
 const restricted = require("../middleware/restriction");
 const { maskName, hidePendingPhoto } = require("../utils/names");
@@ -107,6 +107,19 @@ function recentFragments(session, role, now = Date.now()) {
 function setFragments(session, role, list) {
   const mem = { family: [], provider: [], ...(session.contactMemory || {}) };
   mem[role] = list;
+  session.contactMemory = mem;
+  if (typeof session.markModified === "function") session.markModified("contactMemory");
+}
+
+// Chaîne suspecte par partie (début de numéro livré, chiffres des messages suivants masqués) :
+// { at, n, digits, struck }. Même fenêtre que la mémoire : 5 messages / 15 min. Jamais renvoyée.
+function openChain(session, role, now = Date.now()) {
+  const c = session.contactMemory?.chains?.[role];
+  return c && now - new Date(c.at).getTime() < MEMORY_MS && c.n < MEMORY_MESSAGES - 1 ? c : null;
+}
+function setChain(session, role, chain) {
+  const mem = { family: [], provider: [], ...(session.contactMemory || {}) };
+  mem.chains = { ...(mem.chains || {}), [role]: chain };
   session.contactMemory = mem;
   if (typeof session.markModified === "function") session.markModified("contactMemory");
 }
@@ -262,6 +275,7 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     }
     if (!session.isPaid && (across || direct)) {
       setFragments(session, role, []);
+      setChain(session, role, null);
       if (!session.warnings) session.warnings = { family: 0, provider: 0 };
       const count = (session.warnings[role] || 0) + 1;
       session.warnings[role] = count;
@@ -304,11 +318,50 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
       });
     }
 
+    // Après un début de numéro (chaîne ouverte) : chaque élément numérique est masqué « ••• », le
+    // message est livré masqué avec l'alerte ; UNE tentative par chaîne, seulement si les chiffres
+    // réunis forment un numéro ivoirien (10 chiffres, ou 8 ancien format).
+    const chain = session.isPaid ? null : openChain(session, role);
+    if (chain) {
+      const masked = maskNumericTokens(text);
+      const next = { ...chain, n: chain.n + 1 };
+      if (masked.count > 0) {
+        next.digits = `${chain.digits}${chainDigits(text)}`.slice(0, 16);
+        let attempt = null;
+        const strike = !chain.struck && chainComplete(next.digits);
+        if (strike) {
+          next.struck = true;
+          attempt = await sanctions.recordAttempt(req.user.id, { source: "chat", fields: ["text"], excerpt: `[numéro dicté en plusieurs messages] ${masked.value}` });
+        }
+        setChain(session, role, next);
+        setFragments(session, role, []);
+        const msg = await ChatMessage.create({
+          ...base, senderRole: role, type: "text", message: masked.value, originalEncrypted: encrypt(text), meta: { kind: "numbers_masked" },
+        });
+        session.lastMessageAt = msg.createdAt || new Date();
+        if (!session.lastReadAt) session.lastReadAt = {};
+        session.lastReadAt[role] = session.lastMessageAt;
+        await session.save();
+        chat.emitMessage(io, msg, session);
+        await notifyRecipient(io, session, role, masked.value);
+        const moderation = strike
+          ? { ...sanctions.moderationPayload(attempt, { masked: true, refused: false, fields: ["text"] }), strike: true }
+          : { masked: true, refused: false, fields: ["text"], warning: sanctions.ALERT_CHAIN, attempts: null, sanction: null, strike: false };
+        return res.status(201).json({ blocked: false, message: chat.publicMessage(msg), moderation, session: chat.publicSession(session), reminder: null });
+      }
+      setChain(session, role, next);
+    }
+
     const message = await ChatMessage.create({ ...base, senderRole: role, type: "text", message: text });
     session.lastMessageAt = message.createdAt || new Date();
     if (!session.lastReadAt) session.lastReadAt = {};
     session.lastReadAt[role] = session.lastMessageAt;
     if (fragment) setFragments(session, role, [...previous, { d: fragment.d.slice(-12), p: fragment.pure, i: fragment.intent, at: new Date() }]);
+    // Début suspect (« 07 09 », « +225 07 ») : livré tel quel, la chaîne s'ouvre pour la suite.
+    if (!session.isPaid && !chain) {
+      const start = chainStart(text);
+      if (start) setChain(session, role, { at: new Date(), n: 0, digits: start, struck: false });
+    }
     // Intention sans coordonnée (« mon numéro… », « appelle-moi ») : rappel discret, une fois, non compté.
     let reminder = null;
     if (!session.isPaid && !session.contactReminded?.[role] && hasContactIntent(text)) {

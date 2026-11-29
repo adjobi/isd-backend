@@ -152,7 +152,7 @@ function wordsToDigits(s) {
 
 // Chiffres romains et nombres en langues locales, seulement dans une suite numérique
 // (validators/numericSequence.js) : mode "strict" pour un texte, "fragment" pour la mémoire.
-const { expandNumericTokens: expandRaw } = require("./numericSequence");
+const { expandNumericTokens: expandRaw, romanValue, localValue } = require("./numericSequence");
 const expandNumeric = (s, mode) => expandRaw(s, {
   mode, isNumWord, isRepeat: (w) => w in REPEAT, parseNumberWords,
   isPhone: (digits) => ivorianNumbers(digits).length > 0,
@@ -327,6 +327,49 @@ function chatPhoneAcross(list, { allowPhones = [] } = {}) {
     return { strong: used.every((f) => f.pure !== false) || used.some((f) => f.intent) };
   }
   return null;
+}
+
+// ---------- Chaîne suspecte (« alerte cas de fraude et masque à partir du deuxième message ») ----------
+// Début suspect : morceau de numéro (chatFragment) qui commence par un indicatif ivoirien
+// (01/05/07/21/25/27, précédé ou non de 225 / +225 / 00225), sans être un numéro complet.
+// Renvoie les chiffres du début (sans 00 / 225), ou null.
+const coreDigits = (d) => d.replace(/^00(?=225)/, "").replace(/^225(?=[02])/, "");
+function chainStart(text) {
+  const f = chatFragment(text);
+  if (!f) return null;
+  const core = coreDigits(f.d);
+  if (!/^(?:0[157]|2[157])/.test(core) || core.length >= 10) return null;
+  return core;
+}
+// Numéro atteint par la chaîne : 10 chiffres, ou 8 (ancien format).
+const chainComplete = (digits) => /^(?:0[157]|2[157])\d{6}/.test(coreDigits(digits));
+
+// Chiffres d'un message de la chaîne qui comptent pour la reconstitution : années, montants et
+// nombres compris (« 2025 », « 2400 ») ; heures, dates et quantités avec unité exclues
+// (« à 14h », « le 12/05 », « 3 enfants ») — masquées quand même, mais jamais une tentative.
+const QUANTITY = /\d+\s*(?:h\d*|heures?|min(?:utes?)?|mn|jours?|j|semaines?|mois|ans?|fois|enfants?|eleves?|seances?|cm|mm|km|kg|g|l|ml|cl|%|places?|personnes?)\b/g;
+function chainDigits(text) {
+  let s = expandNumeric(normalize(text), "fragment");
+  s = wordsToDigits(s).text;
+  s = s.replace(/(?<!\d)\d{1,2}[/.-]\d{1,2}(?:[/.-](?:19|20)?\d{2})?(?![\d/.-]?\d)/g, " ");
+  s = s.replace(/(?<!\d)(?:[01]?\d|2[0-3])\s?(?:h|:)\s?(?:[0-5]\d)?(?![a-z:]?\s?\d)/g, " ");
+  s = s.replace(QUANTITY, " ");
+  return s.replace(/\D/g, "");
+}
+
+// Masque chaque élément numérique d'un message (chiffres, nombres en lettres FR / EN, romains en
+// MAJUSCULES, mots dioula / baoulé / nouchi) : { value, count }.
+const MASKED_WORDS = new Set([...Object.keys(UNITS), ...Object.keys(TEENS), ...Object.keys(TENS), "cent", "cents", "hundred", "mille", "thousand", "double", "triple"]);
+function maskNumericTokens(text) {
+  let count = 0;
+  const value = String(text || "").replace(/\p{Nd}+(?:[\uFE0F\u20E3]+)?|\p{L}+/gu, (tok) => {
+    if (/^\p{Nd}/u.test(tok)) { count += 1; return MASK; }
+    const w = normalize(tok);
+    const roman = tok === tok.toUpperCase() && /^[IVXLCO]+$/.test(tok) && romanValue(w) !== null;
+    if (MASKED_WORDS.has(w) || roman || localValue(w) !== null) { count += 1; return MASK; }
+    return tok;
+  });
+  return { value, count };
 }
 
 // Intention de partager ses coordonnées, sans coordonnée : signalée, jamais bloquée.
@@ -576,4 +619,4 @@ function maskForDisplay(text) {
 // Un texte réduit à des masques et de la ponctuation (élément de liste vide après masquage).
 const onlyMasks = (s) => !String(s || "").replace(/•/g, "").replace(/[\p{P}\p{S}\s]/gu, "");
 
-module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, mentionsSocialNetwork, chatFragment, chatPhoneAcross, MASK };
+module.exports = { containsChatContact, normalize, messageDigits, phoneAcrossMessages, hasContactIntent, maskContacts, maskForDisplay, screenContact, onlyMasks, mentionsSocialNetwork, chatFragment, chatPhoneAcross, chainStart, chainDigits, chainComplete, maskNumericTokens, MASK };

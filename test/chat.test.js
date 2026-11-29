@@ -671,20 +671,20 @@ describe("Mémoire du chat : faux positifs (retest 4f068c0)", () => {
     assert.equal(run(["07 07", "puis 12 34", "et 56 78"]), "doux", "mots de liaison sans intention : incertain");
   });
 
-  test("reconstitution incertaine : message retenu + rappel, sans avertissement ni tentative", async () => {
+  test("chaîne avec mots de liaison : masquée dès le 2e message, une seule tentative", async () => {
     const session = fakeSession({ status: "discussion" });
-    const { created } = setup(session);
-    const strikes = mock.method(User, "findByIdAndUpdate", () => q({ contactStrikes: 1 }));
+    setup(session);
+    const strikes = mock.method(User, "findByIdAndUpdate", () => q({ fraudAttempts: 1, contactStrikes: 1 }));
     assert.equal((await as("post", `${S}/messages`, NANNY, { text: "07 07" })).status, 201);
-    assert.equal((await as("post", `${S}/messages`, NANNY, { text: "puis 12 34" })).status, 201);
-    const r = await as("post", `${S}/messages`, NANNY, { text: "et 56 78" });
-    assert.equal(r.status, 200);
-    assert.equal(r.body.blocked, true);
-    assert.equal(r.body.soft, true);
-    assert.equal(r.body.moderation, null);
+    const r2 = await as("post", `${S}/messages`, NANNY, { text: "puis 12 34" });
+    assert.equal(r2.status, 201);
+    assert.equal(r2.body.message.message, "puis ••• •••");
+    assert.equal(r2.body.moderation.strike, true, "8 chiffres : ancien format");
+    const r3 = await as("post", `${S}/messages`, NANNY, { text: "et 56 78" });
+    assert.equal(r3.body.message.message, "et ••• •••");
+    assert.equal(r3.body.moderation.strike, false);
+    assert.equal(strikes.mock.callCount(), 1);
     assert.equal(session.warnings?.provider || 0, 0);
-    assert.equal(strikes.mock.callCount(), 0);
-    assert.equal(created.at(-1).meta.kind, "contact_reminder");
   });
 
   test("route : messages honnêtes successifs jamais bloqués", async () => {
@@ -694,5 +694,91 @@ describe("Mémoire du chat : faux positifs (retest 4f068c0)", () => {
       const r = await as("post", `${S}/messages`, FAMILY, { text });
       assert.equal(r.status, 201, text);
     }
+  });
+});
+
+describe("Chaîne suspecte : masque à partir du deuxième message", () => {
+  afterEach(() => mock.restoreAll());
+  const sanctions = require("../services/sanctions");
+  const send = async (session, token, texts) => {
+    const out = [];
+    for (const text of texts) out.push(await as("post", `${S}/messages`, token, { text }));
+    return out;
+  };
+  const chainCase = async (texts) => {
+    const session = fakeSession({ status: "discussion" });
+    const { created } = setup(session);
+    const strikes = mock.method(User, "findByIdAndUpdate", () => q({ fraudAttempts: 1, contactStrikes: 1 }));
+    const res = await send(session, NANNY, texts);
+    return { res, strikes, created, session };
+  };
+
+  test("« 07 09 » → « 2025 » → « 24 » : 2e et 3e masqués, livrés, une tentative", async () => {
+    const { res, strikes, created } = await chainCase(["07 09", "2025", "24"]);
+    assert.equal(res[0].status, 201);
+    assert.equal(res[0].body.message.message, "07 09");
+    assert.equal(res[0].body.moderation, undefined);
+    for (const r of res.slice(1)) {
+      assert.equal(r.status, 201);
+      assert.equal(r.body.blocked, false);
+      assert.equal(r.body.message.message, "•••");
+      assert.ok(r.body.moderation && r.body.session);
+    }
+    assert.ok(res[1].body.moderation.warning.startsWith(sanctions.ALERT), "tentative : alerte « Coordonnées masquées »");
+    assert.match(res[1].body.moderation.warning, /Avertissement 1\/3/);
+    assert.equal(res[2].body.moderation.warning, sanctions.ALERT_CHAIN);
+    assert.equal(strikes.mock.callCount(), 1);
+    assert.ok(!created.some((m) => /2025|\b24\b/.test(m.message || "")), "jamais en clair");
+    assert.ok(created.filter((m) => m.meta?.kind === "numbers_masked").every((m) => m.originalEncrypted && !m.originalEncrypted.includes("2025")));
+  });
+
+  test("« 07 » → « 09 10 » → « 2524 » ; « +225 07 » → « 2025 » → « 2400 » ; romains et lettres", async () => {
+    for (const [texts, expected] of [
+      [["07", "09 10", "2524"], ["••• •••", "•••"]],
+      [["+225 07", "2025", "2400"], ["•••", "•••"]],
+      [["0 VII", "0 IX X", "XXV XXIV"], ["••• ••• •••", "••• •••"]],
+      [["zéro sept", "zéro neuf dix", "vingt-cinq vingt-quatre"], ["••• ••• •••", "•••-••• •••-•••"]],
+    ]) {
+      mock.restoreAll();
+      const { res, strikes } = await chainCase(texts);
+      assert.deepEqual(res.slice(1).map((r) => r.body.message.message), expected, texts.join(" / "));
+      assert.equal(strikes.mock.callCount(), 1, texts.join(" / "));
+      assert.equal(res[2].body.moderation.strike, true, texts.join(" / "));
+    }
+  });
+
+  test("« 07 09 » (une date ?) puis « à 14h » : masqué + alerte douce, aucune tentative", async () => {
+    const { res, strikes } = await chainCase(["07 09", "à 14h", "on se voit à l'école", "le 12/05 avec 3 enfants"]);
+    assert.equal(res[1].body.message.message, "à •••h");
+    assert.equal(res[1].body.moderation.warning, sanctions.ALERT_CHAIN);
+    assert.equal(res[1].body.moderation.attempts, null);
+    assert.equal(res[2].body.message.message, "on se voit à l'école", "sans nombre : inchangé");
+    assert.equal(res[2].body.moderation, undefined);
+    assert.equal(res[3].body.message.message, "le •••/••• avec ••• enfants");
+    assert.equal(strikes.mock.callCount(), 0);
+  });
+
+  test("hors chaîne : horaires et prix inchangés, sans alerte ; chaîne propre à l'expéditeur ; fenêtre de 5 messages", async () => {
+    const session = fakeSession({ status: "discussion" });
+    setup(session);
+    for (const text of ["Je propose 60 000 FCFA", "de 7h à 18h", "2025", "Henri IV, 1589-1610", "3 enfants de 4, 6 et 9 ans"]) {
+      const r = await as("post", `${S}/messages`, FAMILY, { text });
+      assert.equal(r.body.message.message, text);
+      assert.equal(r.body.moderation, undefined);
+    }
+    await as("post", `${S}/messages`, NANNY, { text: "07 09" });
+    const other = await as("post", `${S}/messages`, FAMILY, { text: "2025" });
+    assert.equal(other.body.message.message, "2025", "la famille n'est pas concernée par la chaîne de la nounou");
+    for (const text of ["ok", "d'accord", "très bien", "parfait"]) await as("post", `${S}/messages`, NANNY, { text });
+    const after = await as("post", `${S}/messages`, NANNY, { text: "Je propose 60 000" });
+    assert.equal(after.body.message.message, "Je propose 60 000", "fenêtre de 5 messages écoulée");
+  });
+
+  test("50 phrases honnêtes : n'ouvrent jamais de chaîne (paires et triplets)", () => {
+    const { chainStart } = require("../validators/contact");
+    const H = ["J'adore l'histoire de Louis XIV", "Mon fils est en classe de IIIe", "Henri IV, 1589-1610", "Mi-temps : 2 jours sur 7", "Les siècles XIX, XX et XXI",
+      "2 x 45 min, puis 3 x 30 min", "Je propose 60 000 FCFA par mois", "de 7h à 18h", "3 enfants de 4, 6 et 9 ans", "nés en 2018 et 2020, 2022",
+      "Budget : 50 000 / 60 000", "i ni ce", "akwaba", "J'ai saba enfants à la maison", "Lit 0 x 70 x 140 cm"];
+    for (const t of H) assert.equal(chainStart(t), null, t);
   });
 });

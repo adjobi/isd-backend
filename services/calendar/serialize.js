@@ -20,8 +20,13 @@ const task = (x) => ({
   history: (x.history || []).map((h) => ({ by: h.by, action: h.action, at: h.at, fields: h.fields || [] })),
 });
 const occurrenceStatus = (o) => ({ taskId: idOf(o.taskId), date: o.date, status: o.status, note: o.note || "", updatedAt: o.updatedAt || null, history: o.history || [] });
+// Pointage : heures retenues (éventuellement corrigées) ET heures serveur d'origine, côte à côte.
+const MAX_CORRECTIONS = 3;
 const checkIn = (c) => ({
   _id: idOf(c), ...pick(c, ["date", "slotStart", "slotEnd", "arrivedAt", "leftAt"]),
+  original: { arrivedAt: c.serverArrivedAt || c.arrivedAt || null, leftAt: c.serverLeftAt || null },
+  corrected: (c.corrections || []).length > 0,
+  correctionsLeft: Math.max(0, MAX_CORRECTIONS - (c.corrections || []).length),
   corrections: (c.corrections || []).map((k) => pick(k, ["field", "from", "to", "reason", "at"])),
 });
 const LOG_KEYS = { nanny: ["meals", "napMinutes", "mood", "activities", "incidents", "note"], tutor: ["notions", "homework", "difficulty", "note"] };
@@ -53,4 +58,4 @@ const schoolEntry = (e) => ({ _id: idOf(e), ...pick(e, ["kind", "date", "subject
 const schoolReport = (r) => ({ _id: idOf(r), ...pick(r, ["month", "sessions", "bySubject", "priorities", "createdAt"]) });
 const event = (e) => ({ _id: idOf(e), ...pick(e, ["title", "date", "start", "end", "kind", "note", "createdAt", "updatedAt"]) });
 
-module.exports = { plan, exception, task, occurrenceStatus, checkIn, log, absence, payment, schoolEntry, schoolReport, event, RECEIPT_MENTION };
+module.exports = { MAX_CORRECTIONS, plan, exception, task, occurrenceStatus, checkIn, log, absence, payment, schoolEntry, schoolReport, event, RECEIPT_MENTION };

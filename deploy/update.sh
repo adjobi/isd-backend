@@ -18,6 +18,15 @@ if ! grep -q '^IDENTITY_ENCRYPTION_KEY=' .env; then
   { echo "# Clé distincte pour les photos de vérification d'identité."; echo "IDENTITY_ENCRYPTION_KEY=$(openssl rand -hex 32)"; } >> .env
   chmod 600 .env
 fi
+# Liste d'interdiction et clé de la fiche enfant, ajoutées aux installations antérieures (jamais remplacées).
+if ! grep -q '^BLOCKLIST_SECRET=' .env; then
+  { echo "# Liste d'interdiction des comptes fermés : ne JAMAIS changer."; echo "BLOCKLIST_SECRET=$(openssl rand -hex 32)"; } >> .env
+  chmod 600 .env
+fi
+if ! grep -q '^CHILD_DATA_KEY=' .env; then
+  { echo "# Fiche enfant (données de santé de mineurs) : clé distincte, 64 caractères hexadécimaux."; echo "CHILD_DATA_KEY=$(openssl rand -hex 32)"; } >> .env
+  chmod 600 .env
+fi
 if [ ! -d "$MOBILE_DIR" ]; then echo "Application introuvable : $MOBILE_DIR (clonez isd-mobile à côté d'isd-backend)"; exit 1; fi
 
 if [ "${1:-}" != "--no-pull" ]; then

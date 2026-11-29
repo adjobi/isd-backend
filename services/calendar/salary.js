@@ -52,10 +52,28 @@ function nextDue(schedule, today, sessionDates = []) {
   return list[0] || null;
 }
 
+// Heures retenues d'un pointage : la correction compte seulement si elle reste à ± 3 h de l'heure
+// serveur (départ jamais pointé : ± 3 h de la fin du créneau), sinon l'heure serveur.
+const CORRECTION_BOUND_MS = 3 * 60 * 60 * 1000;
+function effectiveTimes(c) {
+  const server = c.serverArrivedAt ? new Date(c.serverArrivedAt) : new Date(c.arrivedAt);
+  const a = new Date(c.arrivedAt);
+  const arrivedAt = Math.abs(a - server) <= CORRECTION_BOUND_MS ? a : server;
+  let leftAt = null;
+  if (c.leftAt) {
+    const l = new Date(c.leftAt);
+    const ref = c.serverLeftAt ? new Date(c.serverLeftAt) : t.instant(c.date, c.slotEnd || "23:59");
+    if (Math.abs(l - ref) <= CORRECTION_BOUND_MS) leftAt = l;
+    else leftAt = c.serverLeftAt ? new Date(c.serverLeftAt) : null;
+  }
+  if (leftAt && leftAt <= arrivedAt) leftAt = c.serverLeftAt && new Date(c.serverLeftAt) > arrivedAt ? new Date(c.serverLeftAt) : null;
+  return { arrivedAt, leftAt };
+}
+
 // Estimation indicative à partir du salaire convenu et des pointages de la période.
 function estimate({ unit, agreedPrice, frequency, checkIns = [] }) {
   const price = Number(agreedPrice) || 0;
-  const done = checkIns.filter((c) => c.arrivedAt);
+  const done = checkIns.filter((c) => c.arrivedAt).map((c) => ({ ...c, ...effectiveTimes(c) }));
   let amount = null;
   let basis = unit;
   let quantity = null;
@@ -80,4 +98,4 @@ function estimate({ unit, agreedPrice, frequency, checkIns = [] }) {
   return { amount, basis, quantity, label: ESTIMATE_LABEL };
 }
 
-module.exports = { ESTIMATE_LABEL, NOTICE, defaultSchedule, scheduleOf, dueDatesBetween, periodOf, nextDue, estimate };
+module.exports = { CORRECTION_BOUND_MS, effectiveTimes, ESTIMATE_LABEL, NOTICE, defaultSchedule, scheduleOf, dueDatesBetween, periodOf, nextDue, estimate };

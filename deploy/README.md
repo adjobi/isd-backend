@@ -145,6 +145,13 @@ dont vous gardez une copie en lieu sûr.
 - Espace ISD : session de 12 h, droits relus en base à chaque action, journal de toutes les actions
   (paiements confirmés ou refusés, tarifs, avis, double authentification), visible dans l'onglet *Tarifs*.
 - Le serveur refuse de démarrer si la configuration est dangereuse (clé secrète courte, CORS ouvert…).
+- Calendrier de mission : la fiche enfant est chiffrée avec sa propre clé (`CHILD_DATA_KEY`, créée par
+  install.sh / update.sh, à sauvegarder avec `.env`) et supprimée 30 jours après la fin de la mission.
+
+### À prévoir avant plusieurs instances de l'API
+- Les limites de débit (connexion, inscription, calendrier…) sont gardées **en mémoire** par chaque
+  instance : avec plusieurs instances, chacune compte séparément. Passer alors à un stockage partagé
+  (Redis ou MongoDB). Le planificateur du calendrier, lui, est déjà protégé par un verrou en base.
 
 ## Paiement automatique CinetPay (plus tard)
 

@@ -100,11 +100,12 @@ class MemoryDb {
     return obj;
   }
   checkUnique(Model, obj, ignoreId = null) {
-    const keys = [["_id"], ...(this.uniques.get(Model.modelName) || [])];
-    for (const [path, opts] of Object.entries(Model.schema.paths)) if (opts.options?.unique) keys.push([path]);
-    for (const idx of Model.schema.indexes()) if (idx[1]?.unique) keys.push(Object.keys(idx[0]));
-    for (const fields of keys) {
-      const dup = this.col(Model.modelName).find((d) => String(d._id) !== String(ignoreId) && fields.every((f) => eq(get(d, f), get(obj, f))));
+    const keys = [[["_id"], null]];
+    for (const [path, opts] of Object.entries(Model.schema.paths)) if (opts.options?.unique) keys.push([[path], null]);
+    for (const idx of Model.schema.indexes()) if (idx[1]?.unique) keys.push([Object.keys(idx[0]), idx[1].partialFilterExpression || null]);
+    for (const [fields, partial] of keys) {
+      if (partial && !matches(obj, partial)) continue;
+      const dup = this.col(Model.modelName).find((d) => String(d._id) !== String(ignoreId) && (!partial || matches(d, partial)) && fields.every((f) => eq(get(d, f), get(obj, f))));
       if (dup) { const e = new Error("E11000 duplicate key"); e.code = 11000; throw e; }
     }
   }

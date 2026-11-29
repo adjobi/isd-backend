@@ -10,6 +10,7 @@ const t = require("../../services/calendar/time");
 const occ = require("../../services/calendar/occurrences");
 const view = require("../../services/calendar/view");
 const ser = require("../../services/calendar/serialize");
+const salary = require("../../services/calendar/salary");
 const { notify, emitUpdate } = require("../../services/calendar/notify");
 
 const router = a.params(express.Router());
@@ -28,10 +29,12 @@ router.post("/:offerId/checkins", auth, restricted, a.limits.checkin, async (req
     if (!ctx) return undefined;
     if (ctx.role !== "provider") return a.forbid(res, a.PROVIDER_ONLY);
     const { slots } = await view.loadSlots(ctx, ctx.today, ctx.today);
-    const working = slots.filter(occ.isWorking);
+    // Pointage seulement sur un créneau confirmé (planning accepté par les deux parties).
+    const working = slots.filter((s) => s.status === "planned");
     if (!working.length) {
       const absent = slots.some((s) => s.status === "absent" || s.status === "leave");
-      return res.status(409).json({ message: absent ? "Vous avez déclaré une absence ce jour-là." : "Aucun créneau prévu aujourd'hui." });
+      const toConfirm = slots.some((s) => s.status === "to_confirm");
+      return res.status(409).json({ message: absent ? "Vous avez déclaré une absence ce jour-là." : toConfirm ? "Le planning n'est pas encore confirmé : pointage impossible." : "Aucun créneau prévu aujourd'hui." });
     }
     const nowMin = t.local(ctx.now).minutes;
     let slot;
@@ -49,7 +52,7 @@ router.post("/:offerId/checkins", auth, restricted, a.limits.checkin, async (req
       if (nowMin < t.toMin(slot.start) - EARLY_MIN) return res.status(409).json({ message: "Trop tôt : vous pourrez pointer 2 h avant le début du créneau." });
       let doc;
       try {
-        doc = await CheckIn.create({ contractId: ctx.contractId, offerId: ctx.offerId, date: ctx.today, slotStart: slot.start, slotEnd: slot.end, arrivedAt: ctx.now });
+        doc = await CheckIn.create({ contractId: ctx.contractId, offerId: ctx.offerId, date: ctx.today, slotStart: slot.start, slotEnd: slot.end, arrivedAt: ctx.now, serverArrivedAt: ctx.now });
       } catch (err) {
         if (err?.code === 11000) return res.status(409).json({ message: "Arrivée déjà pointée pour ce créneau." });
         throw err;
@@ -69,7 +72,8 @@ router.post("/:offerId/checkins", auth, restricted, a.limits.checkin, async (req
     }
     if (!slot.checkIn) return res.status(409).json({ message: "Pointez d'abord votre arrivée." });
     if (slot.checkIn.leftAt) return res.status(409).json({ message: "Départ déjà pointé pour ce créneau." });
-    const saved = await CheckIn.findOneAndUpdate({ _id: slot.checkIn._id, contractId: ctx.contractId, leftAt: null }, { $set: { leftAt: ctx.now } }, { new: true }).lean();
+    // Heure serveur du départ posée une seule fois ; une correction ne la modifie jamais.
+    const saved = await CheckIn.findOneAndUpdate({ _id: slot.checkIn._id, contractId: ctx.contractId, leftAt: null, serverLeftAt: null }, { $set: { leftAt: ctx.now, serverLeftAt: ctx.now } }, { new: true }).lean();
     if (!saved) return res.status(409).json({ message: "Départ déjà pointé pour ce créneau." });
     await notify(io(req), ctx.familyId, { title: "Départ pointé", category: "checkin", offerId: ctx.offerId, ref: saved._id, message: `${a.nameOf(ctx)} a pointé son départ à ${hm(ctx.now)}.` });
     emitUpdate(io(req), ctx, "checkin", { id: String(saved._id), date: ctx.today });
@@ -89,8 +93,14 @@ router.patch("/:offerId/checkins/:id", auth, restricted, a.limits.checkin, async
     const c = await CheckIn.findOne({ _id: req.params.id, contractId: ctx.contractId }).lean();
     if (!c) return res.status(404).json({ message: "Pointage introuvable" });
     if (t.daysBetween(c.date, ctx.today) > CORRECTION_DAYS) return res.status(409).json({ message: `Correction possible pendant ${CORRECTION_DAYS} jours.` });
+    if ((c.corrections || []).length >= ser.MAX_CORRECTIONS) return res.status(409).json({ code: "corrections_limit", message: `${ser.MAX_CORRECTIONS} corrections maximum pour ce pointage.` });
     const arrivedAt = r.value.arrivedAt ? t.instant(c.date, r.value.arrivedAt) : new Date(c.arrivedAt);
     const leftAt = r.value.leftAt ? t.instant(c.date, r.value.leftAt) : (c.leftAt ? new Date(c.leftAt) : null);
+    const serverArrived = new Date(c.serverArrivedAt || c.arrivedAt);
+    const leftRef = c.serverLeftAt ? new Date(c.serverLeftAt) : t.instant(c.date, c.slotEnd);
+    const BOUND_MESSAGE = "Correction limitée à 3 h autour de l'heure pointée.";
+    if (r.value.arrivedAt && Math.abs(arrivedAt - serverArrived) > salary.CORRECTION_BOUND_MS) return a.bad(res, { arrivedAt: BOUND_MESSAGE });
+    if (r.value.leftAt && Math.abs(leftAt - leftRef) > salary.CORRECTION_BOUND_MS) return a.bad(res, { leftAt: BOUND_MESSAGE });
     if (arrivedAt > ctx.now || (leftAt && leftAt > ctx.now)) return a.bad(res, { [r.value.leftAt ? "leftAt" : "arrivedAt"]: "Heure dans le futur." });
     if (leftAt && leftAt <= arrivedAt) return a.bad(res, { leftAt: "Le départ doit être après l'arrivée." });
     const at = new Date();
@@ -99,13 +109,13 @@ router.patch("/:offerId/checkins/:id", auth, restricted, a.limits.checkin, async
     if (r.value.leftAt) corrections.push({ field: "leftAt", from: c.leftAt || null, to: leftAt, reason: r.value.reason, at });
     const saved = await CheckIn.findOneAndUpdate(
       { _id: c._id, updatedAt: c.updatedAt },
-      { $set: { arrivedAt, leftAt }, $push: { corrections: { $each: corrections, $slice: -20 } } },
+      { $set: { arrivedAt, leftAt }, $push: { corrections: { $each: corrections } } },
       { new: true },
     ).lean();
     if (!saved) return res.status(409).json({ message: "Ce pointage vient d'être modifié. Rechargez et réessayez." });
     await notify(io(req), ctx.familyId, {
       title: "Pointage corrigé", category: "checkin", offerId: ctx.offerId, ref: c._id,
-      message: `${a.nameOf(ctx)} a corrigé son pointage du ${t.formatDay(c.date)} : ${r.value.reason}`,
+      message: `${a.nameOf(ctx)} a corrigé son pointage du ${t.formatDay(c.date)}.`,
     });
     emitUpdate(io(req), ctx, "checkin", { id: String(c._id), date: c.date });
     return res.json({ checkIn: ser.checkIn(saved) });
@@ -121,7 +131,7 @@ router.get("/:offerId/checkins", auth, a.limits.read, async (req, res) => {
     const w = v.readWindow(req.query, ctx.today, { defaultFrom: t.addDays(ctx.today, -29), defaultDays: 29 });
     if (w.error) return res.status(400).json({ message: w.error });
     const list = await CheckIn.find({ contractId: ctx.contractId, date: { $gte: w.from, $lte: w.to } }).sort({ date: 1, slotStart: 1 }).lean();
-    const minutes = list.reduce((n, c) => n + (c.leftAt ? Math.max(0, Math.round((new Date(c.leftAt) - new Date(c.arrivedAt)) / t.MIN_MS)) : 0), 0);
+    const minutes = list.reduce((n, c) => { const e = salary.effectiveTimes(c); return n + (e.leftAt ? Math.max(0, Math.round((e.leftAt - e.arrivedAt) / t.MIN_MS)) : 0); }, 0);
     return res.json({ checkIns: list.map(ser.checkIn), totals: { days: new Set(list.map((c) => c.date)).size, minutes } });
   } catch (err) {
     return a.serverError(res, err, "pointages");

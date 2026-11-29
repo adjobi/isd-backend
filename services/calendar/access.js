@@ -40,17 +40,21 @@ const roleOn = (invoice, userId) => {
   return null;
 };
 
+// Même contrôle partout (routes d'une mission et vues « Ma semaine ») : facture ISD réglée et
+// parties de la facture identiques à celles du récapitulatif.
+const partiesMatch = (invoice, contract) => !!invoice && !!contract && invoice.status === "paid"
+  && idOf(contract.family) === idOf(invoice.family) && idOf(contract.provider) === idOf(invoice.provider);
+const INVOICE_FIELDS = "offerId family provider status guaranteeUntil guaranteeUsedAt startDate";
+
 // Contexte d'une mission pour l'utilisateur, ou réponse d'erreur envoyée (renvoie null).
 async function loadMission(req, res, { allowEnded = false } = {}) {
   const offerId = req.params.offerId;
-  const invoice = await Invoice.findOne({ offerId }).select("offerId family provider status guaranteeUntil guaranteeUsedAt startDate").lean();
+  const invoice = await Invoice.findOne({ offerId }).select(INVOICE_FIELDS).lean();
   const role = roleOn(invoice, req.user.id);
   if (!invoice || !role) { res.status(404).json({ message: "Mission introuvable" }); return null; }
   if (invoice.status !== "paid") { res.status(409).json(NOT_READY); return null; }
   const contract = await Contract.findOne({ offerId }).lean();
-  if (!contract || idOf(contract.family) !== idOf(invoice.family) || idOf(contract.provider) !== idOf(invoice.provider)) {
-    res.status(409).json(NOT_READY); return null;
-  }
+  if (!partiesMatch(invoice, contract)) { res.status(409).json(NOT_READY); return null; }
   const now = new Date();
   const state = stateOf(contract, now);
   if (state === "ended" && !allowEnded) { res.status(403).json(ENDED); return null; }
@@ -87,15 +91,21 @@ function missionInfo(ctx, colorIndex = 0) {
   };
 }
 
-// Missions actives ou en préavis d'un utilisateur, avec une couleur stable (ordre de création).
+// Missions actives ou en préavis d'un utilisateur, avec une couleur stable (ordre de création),
+// avec le même contrôle de facture et de parties que loadMission.
 async function activeMissions(userId, now = new Date()) {
   const contracts = await Contract.find({ $or: [{ family: userId }, { provider: userId }] }).sort({ createdAt: 1 }).lean();
+  if (!contracts.length) return [];
+  const invoices = await Invoice.find({ offerId: { $in: contracts.map((c) => c.offerId) } }).select(INVOICE_FIELDS).lean();
+  const byOffer = new Map(invoices.map((i) => [idOf(i.offerId), i]));
   const out = [];
   contracts.forEach((contract, i) => {
+    const invoice = byOffer.get(idOf(contract.offerId));
+    const role = roleOn(invoice, userId);
+    if (!role || !partiesMatch(invoice, contract)) return;
     const state = stateOf(contract, now);
     if (state !== "active" && state !== "ending") return;
-    const role = idOf(contract.family) === String(userId) ? "family" : "provider";
-    out.push({ ctx: contextOf({ invoice: null, contract, role, state, now }), colorIndex: i % 6 });
+    out.push({ ctx: contextOf({ invoice, contract, role, state, now }), colorIndex: i % 6 });
   });
   return out;
 }
@@ -117,13 +127,13 @@ async function colorOf(userId, contractId) {
 const forbid = (res, message) => res.status(403).json({ message });
 const bad = (res, errors) => res.status(400).json({ message: Object.values(errors)[0], errors });
 
-function serverError(res, err, where, { quiet = false } = {}) {
-  // Jamais le contenu saisi dans les journaux (fiche enfant : seulement le type d'erreur).
-  console.error(`calendrier ${where} :`, quiet ? err?.name || "erreur" : `${err?.name || ""} ${err?.message || ""}`.trim());
+function serverError(res, err, where) {
+  // Jamais le contenu saisi dans les journaux : seulement le type d'erreur et son code (pas err.message).
+  console.error(`calendrier ${where} :`, err?.name || "erreur", err?.code || "");
   return res.status(500).json({ message: "Erreur serveur. Réessayez dans un instant." });
 }
 
 module.exports = {
   NOT_READY, ENDED, FAMILY_ONLY, PROVIDER_ONLY, AFTER_END, RATE_MESSAGE, limits, resetLimits, params, validId, idOf, roleOn,
-  loadMission, contextOf, afterEnd, missionInfo, nameOf, colorOf, activeMissions, forbid, bad, serverError,
+  loadMission, partiesMatch, contextOf, afterEnd, missionInfo, nameOf, colorOf, activeMissions, forbid, bad, serverError,
 };

@@ -19,9 +19,11 @@ const salaryPaymentSchema = new Schema(
     disputedAt: { type: Date, default: null },
     disputeMessage: { type: String, default: "" },
     receiptNumber: { type: String, default: null },
+    // Versement en vigueur (déclaré ou reçu) : un seul par échéance (index unique partiel).
+    active: { type: Boolean, default: true },
   },
   { timestamps: true }
 );
-salaryPaymentSchema.index({ contractId: 1, dueDate: 1 });
+salaryPaymentSchema.index({ contractId: 1, dueDate: 1 }, { unique: true, partialFilterExpression: { active: true } });
 
 module.exports = mongoose.model("SalaryPayment", salaryPaymentSchema);

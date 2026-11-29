@@ -20,6 +20,8 @@ const dailyLogSchema = new Schema(
     difficulty: { type: String, default: null },
     // Commun
     note: { type: String, default: "" },
+    // Contenu effacé 30 jours après la fin de la mission (seul le nombre de résumés reste).
+    contentPurgedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

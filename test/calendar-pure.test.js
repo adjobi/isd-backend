@@ -8,7 +8,7 @@ const salary = require("../services/calendar/salary");
 const v = require("../services/calendar/validate");
 const school = require("../services/calendar/school");
 const schoolCalendar = require("../services/calendar/schoolCalendar");
-const { encryptChild, decryptChild } = require("../utils/childCrypto");
+const { encryptChild, decryptChild, needsRotation, kidOf } = require("../utils/childCrypto");
 
 describe("Fuseau Africa/Abidjan", () => {
   test("jour et heure locaux, instant d'un jour + heure", () => {
@@ -128,7 +128,7 @@ describe("Rappel du salaire (aide-mémoire, sans lien avec les frais ISD)", () =
     assert.equal(salary.nextDue({ frequency: "session" }, "2026-12-01", ["2026-12-03", "2026-12-01"]), "2026-12-01");
   });
   test("estimation selon l'unité convenue", () => {
-    const ci = (date, from, to) => ({ date, arrivedAt: new Date(`${date}T${from}:00Z`), leftAt: to ? new Date(`${date}T${to}:00Z`) : null });
+    const ci = (date, from, to) => ({ date, slotEnd: "17:00", arrivedAt: new Date(`${date}T${from}:00Z`), serverArrivedAt: new Date(`${date}T${from}:00Z`), leftAt: to ? new Date(`${date}T${to}:00Z`) : null, serverLeftAt: to ? new Date(`${date}T${to}:00Z`) : null });
     const checkIns = [ci("2026-12-01", "07:00", "17:30"), ci("2026-12-02", "07:00", "17:00"), ci("2026-12-02", "18:00", null)];
     assert.deepEqual(salary.estimate({ unit: "month", agreedPrice: 60000, frequency: "monthly" }), { amount: 60000, basis: "month", quantity: 1, label: "Estimation, à vérifier ensemble" });
     assert.equal(salary.estimate({ unit: "month", agreedPrice: 52000, frequency: "weekly" }).amount, 12000);
@@ -136,6 +136,20 @@ describe("Rappel du salaire (aide-mémoire, sans lien avec les frais ISD)", () =
     assert.equal(salary.estimate({ unit: "hour", agreedPrice: 1000, frequency: "monthly", checkIns }).amount, 20500);
     assert.equal(salary.estimate({ unit: "day", agreedPrice: 5000, frequency: "monthly", checkIns }).amount, 10000);
     assert.equal(salary.estimate({ unit: "session", agreedPrice: 3000, frequency: "monthly", checkIns }).amount, 9000);
+  });
+});
+
+describe("Pointage : heures corrigées retenues seulement à ± 3 h des heures serveur", () => {
+  test("effectiveTimes", () => {
+    const base = { date: "2026-12-02", slotEnd: "17:00", serverArrivedAt: new Date("2026-12-02T07:00:00Z"), serverLeftAt: new Date("2026-12-02T17:00:00Z") };
+    const e1 = salary.effectiveTimes({ ...base, arrivedAt: new Date("2026-12-02T06:30:00Z"), leftAt: new Date("2026-12-02T18:00:00Z") });
+    assert.deepEqual([e1.arrivedAt.toISOString(), e1.leftAt.toISOString()], ["2026-12-02T06:30:00.000Z", "2026-12-02T18:00:00.000Z"]);
+    const e2 = salary.effectiveTimes({ ...base, arrivedAt: new Date("2026-12-02T02:00:00Z"), leftAt: new Date("2026-12-02T23:00:00Z") });
+    assert.deepEqual([e2.arrivedAt.toISOString(), e2.leftAt.toISOString()], ["2026-12-02T07:00:00.000Z", "2026-12-02T17:00:00.000Z"], "hors limites : heures serveur");
+    const e3 = salary.effectiveTimes({ ...base, serverLeftAt: null, arrivedAt: base.serverArrivedAt, leftAt: new Date("2026-12-02T23:30:00Z") });
+    assert.equal(e3.leftAt, null, "départ jamais pointé, correction hors limites : non compté");
+    const est = salary.estimate({ unit: "hour", agreedPrice: 1000, frequency: "monthly", checkIns: [{ ...base, arrivedAt: new Date("2026-12-02T01:00:00Z"), leftAt: new Date("2026-12-02T17:00:00Z") }] });
+    assert.equal(est.quantity, 10, "arrivée corrigée à 1:00 ignorée");
   });
 });
 
@@ -176,7 +190,8 @@ describe("Validation des saisies", () => {
     assert.equal(v.readChildren({ children: [] }).errors.children, "Ajoutez au moins un enfant.");
     const kids = v.readChildren({ children: [{ firstName: "Léa", age: 18, pickupPeople: [{ firstName: "Tata", relation: "tante 0701020304" }] }] }).errors;
     assert.equal(kids["children.0.age"], "Âge : entre 0 et 17 ans.");
-    assert.match(kids["children.0.pickupPeople"], /sans numéro/);
+    assert.equal(kids["children.0.pickupPeople"], undefined, "coordonnées permises pendant la mission");
+    assert.match(v.readChildren({ children: [{ firstName: "Léa", age: 3, pickupPeople: [{ firstName: "", relation: "Tante" }] }] }).errors["children.0.pickupPeople"], /prénom/);
     assert.equal(v.readAbsence({ kind: "absence", from: today, reason: "maladie" }, "family", today).forbidden, "Seul le prestataire déclare une absence.");
     assert.equal(v.readAbsence({ kind: "day_off", from: today }, "provider", today).forbidden, "Seule la famille déclare un jour off.");
     assert.equal(v.readAbsence({ kind: "absence", from: "2026-11-29", reason: "maladie" }, "provider", today).errors.from, "Absence : aujourd'hui, hier ou plus tard.");
@@ -198,52 +213,79 @@ describe("Validation des saisies", () => {
 });
 
 describe("Fiche enfant : chiffrement AES-256-GCM avec clé dédiée", () => {
-  const saved = { ...process.env };
-  const restore = () => { for (const k of ["CHILD_DATA_KEY", "NODE_ENV"]) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } };
-  test("aller-retour, liaison à la mission, falsification détectée", () => {
-    process.env.CHILD_DATA_KEY = "a".repeat(64);
-    try {
-      const data = [{ firstName: "Léa", allergies: "Arachide" }];
-      const c = encryptChild(data, "64b0000000000000000000f2");
-      assert.ok(c.startsWith("v1.") && !c.includes("Arachide"));
-      assert.deepEqual(decryptChild(c, "64b0000000000000000000f2"), data);
-      assert.equal(decryptChild(c, "64b0000000000000000000f3"), null, "copié dans une autre mission");
-      const parts = c.split(".");
-      parts[3] = Buffer.from("trafiqué").toString("base64");
-      assert.equal(decryptChild(parts.join("."), "64b0000000000000000000f2"), null);
-      process.env.CHILD_DATA_KEY = "b".repeat(64);
-      assert.equal(decryptChild(c, "64b0000000000000000000f2"), null, "autre clé");
-    } finally { restore(); }
-  });
-  test("clé absente : dérivée en développement, refusée en production", () => {
+  const KEYS = ["CHILD_DATA_KEY", "CHILD_DATA_KEYS_OLD", "NODE_ENV", "NODE_TEST_CONTEXT", "JWT_SECRET", "CHAT_ENCRYPTION_KEY", "IDENTITY_ENCRYPTION_KEY"];
+  const withEnv = (fn) => {
+    const before = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
+    try { return fn(); } finally { for (const [k, val] of Object.entries(before)) { if (val === undefined) delete process.env[k]; else process.env[k] = val; } }
+  };
+  const A = "a".repeat(64);
+  const B = "b".repeat(64);
+  test("format v2.<kid>, aller-retour, liaison à la mission, falsification détectée", () => withEnv(() => {
+    process.env.CHILD_DATA_KEY = A;
+    const data = [{ firstName: "Léa", allergies: "Arachide" }];
+    const c = encryptChild(data, "64b0000000000000000000f2");
+    const parts = c.split(".");
+    assert.equal(parts.length, 5);
+    assert.equal(parts[0], "v2");
+    assert.equal(parts[1], kidOf(Buffer.from(A, "hex")));
+    assert.ok(!c.includes("Arachide"));
+    assert.deepEqual(decryptChild(c, "64b0000000000000000000f2"), data);
+    assert.equal(decryptChild(c, "64b0000000000000000000f3"), null, "copié dans une autre mission");
+    const bad = [...parts];
+    bad[4] = Buffer.from("trafiqué").toString("base64");
+    assert.equal(decryptChild(bad.join("."), "64b0000000000000000000f2"), null);
+  }));
+  test("rotation : nouvelle clé, ancienne acceptée en déchiffrement seulement", () => withEnv(() => {
+    process.env.CHILD_DATA_KEY = A;
+    const c = encryptChild({ x: 1 }, "m");
+    process.env.CHILD_DATA_KEY = B;
+    assert.equal(decryptChild(c, "m"), null, "ancienne clé non déclarée");
+    process.env.CHILD_DATA_KEYS_OLD = `${"c".repeat(64)}, ${A}`;
+    assert.deepEqual(decryptChild(c, "m"), { x: 1 });
+    assert.equal(needsRotation(c), true);
+    const fresh = encryptChild({ x: 1 }, "m");
+    assert.equal(fresh.split(".")[1], kidOf(Buffer.from(B, "hex")), "toujours chiffré avec la clé courante");
+    assert.equal(needsRotation(fresh), false);
+  }));
+  test("clé absente ou non hexadécimale : dérivée seulement en développement / test, sinon refus", () => withEnv(() => {
     delete process.env.CHILD_DATA_KEY;
-    try {
-      const c = encryptChild({ a: 1 }, "x");
-      assert.deepEqual(decryptChild(c, "x"), { a: 1 });
-      process.env.NODE_ENV = "production";
-      assert.throws(() => encryptChild({ a: 1 }, "x"), /CHILD_DATA_KEY/);
-    } finally { restore(); }
-  });
-  test("config/env.js : CHILD_DATA_KEY obligatoire (≥ 32 octets, distincte) en production", () => {
-    const { checkEnv } = require("../config/env");
-    const keys = ["NODE_ENV", "CHILD_DATA_KEY", "JWT_SECRET", "CHAT_ENCRYPTION_KEY"];
-    const before = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-    try {
-      process.env.NODE_ENV = "production";
-      process.env.CHAT_ENCRYPTION_KEY = "c".repeat(64);
-      delete process.env.CHILD_DATA_KEY;
-      assert.ok(checkEnv().some((p) => p.startsWith("CHILD_DATA_KEY doit faire au moins 32 octets")));
-      process.env.CHILD_DATA_KEY = "c".repeat(64);
-      assert.ok(checkEnv().some((p) => p === "CHILD_DATA_KEY doit être différente des autres clés"));
-      process.env.CHILD_DATA_KEY = "d".repeat(64);
-      assert.ok(!checkEnv().some((p) => p.startsWith("CHILD_DATA_KEY")));
-      process.env.NODE_ENV = "development";
-      delete process.env.CHILD_DATA_KEY;
-      assert.ok(!checkEnv().some((p) => p.startsWith("CHILD_DATA_KEY")));
-    } finally {
-      for (const [k, val] of Object.entries(before)) { if (val === undefined) delete process.env[k]; else process.env[k] = val; }
+    assert.deepEqual(decryptChild(encryptChild({ a: 1 }, "x"), "x"), { a: 1 }, "lanceur de tests");
+    delete process.env.NODE_TEST_CONTEXT;
+    for (const env of [undefined, "production", "staging"]) {
+      if (env) process.env.NODE_ENV = env; else delete process.env.NODE_ENV;
+      assert.throws(() => encryptChild({ a: 1 }, "x"), /CHILD_DATA_KEY/, String(env));
     }
-  });
+    process.env.NODE_ENV = "production";
+    process.env.CHILD_DATA_KEY = "x".repeat(40);
+    assert.throws(() => encryptChild({ a: 1 }, "x"), /64 caractères/);
+    process.env.NODE_ENV = "development";
+    delete process.env.CHILD_DATA_KEY;
+    assert.ok(encryptChild({ a: 1 }, "x").startsWith("v2."));
+  }));
+  test("config/env.js : 64 hex obligatoires hors développement/test (problème fatal), distincte des autres clés", () => withEnv(() => {
+    const { checkEnv, isFatal } = require("../config/env");
+    delete process.env.NODE_TEST_CONTEXT;
+    process.env.CHAT_ENCRYPTION_KEY = "c".repeat(64);
+    for (const env of [undefined, "production"]) {
+      if (env) process.env.NODE_ENV = env; else delete process.env.NODE_ENV;
+      delete process.env.CHILD_DATA_KEY;
+      const p = checkEnv().find((x) => x.startsWith("CHILD_DATA_KEY"));
+      assert.equal(p, "CHILD_DATA_KEY doit faire 64 caractères hexadécimaux (obligatoire hors développement)");
+      assert.equal(isFatal(p), true, "refus de démarrer même hors production");
+      process.env.CHILD_DATA_KEY = "z".repeat(64);
+      assert.ok(checkEnv().some((x) => x.startsWith("CHILD_DATA_KEY doit faire 64")), "non hexadécimale");
+    }
+    process.env.CHILD_DATA_KEY = "c".repeat(64);
+    assert.ok(checkEnv().includes("CHILD_DATA_KEY doit être différente des autres clés"));
+    process.env.CHILD_DATA_KEY = "d".repeat(64);
+    assert.ok(!checkEnv().some((x) => x.startsWith("CHILD_DATA_KEY")));
+    delete process.env.CHILD_DATA_KEY;
+    process.env.NODE_ENV = "development";
+    assert.ok(!checkEnv().some((x) => x.startsWith("CHILD_DATA_KEY")));
+    process.env.NODE_ENV = "test";
+    assert.ok(!checkEnv().some((x) => x.startsWith("CHILD_DATA_KEY")));
+    assert.equal(isFatal("JWT_SECRET manquant"), false);
+  }));
 });
 
 describe("Suivi scolaire", () => {

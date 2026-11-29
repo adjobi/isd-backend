@@ -21,8 +21,6 @@ const { notify, emitUpdate } = require("../../services/calendar/notify");
 
 const router = a.params(express.Router());
 const io = (req) => req.app.get("io");
-const fcfa = (n) => `${Number(n).toLocaleString("fr-FR")} FCFA`;
-const METHOD = { cash: "espèces", mobile_money: "Mobile Money" };
 const WEEKDAYS = ["", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
 const scheduleLabel = (s) => (s.frequency === "monthly" ? `le ${s.dayOfMonth} de chaque mois` : s.frequency === "weekly" ? `chaque ${WEEKDAYS[s.weekday]}` : "après chaque séance");
 
@@ -104,11 +102,12 @@ router.post("/:offerId/salary/payments", auth, restricted, a.limits.write, async
     const plain = doc.toObject ? doc.toObject() : doc;
     await notify(io(req), ctx.providerId, {
       title: "Salaire versé", category: "salary", offerId: ctx.offerId, ref: plain._id,
-      message: `${a.nameOf(ctx)} indique vous avoir versé ${fcfa(p.amount)} (${METHOD[p.method]}) le ${t.formatDay(p.paidOn)}. Confirmez la réception dans « Ma semaine ».`,
+      message: `${a.nameOf(ctx)} indique avoir versé le salaire (échéance du ${t.formatDay(p.dueDate)}). Confirmez la réception dans « Ma semaine ».`,
     });
     emitUpdate(io(req), ctx, "salary", { id: String(plain._id) });
     return res.status(201).json({ payment: ser.payment(plain, ctx) });
   } catch (err) {
+    if (err?.code === 11000) return res.status(409).json({ message: "Ce versement est déjà enregistré." });
     return a.serverError(res, err, "versement");
   }
 });
@@ -130,14 +129,14 @@ async function providerAnswer(req, res, kind) {
   const now = new Date();
   const set = kind === "confirm"
     ? { status: "received", receivedAt: now, receiptNumber: `REC-${p.dueDate.slice(0, 7)}-${crypto.randomBytes(3).toString("hex").toUpperCase()}` }
-    : { status: "disputed", disputedAt: now, disputeMessage: message };
+    : { status: "disputed", disputedAt: now, disputeMessage: message, active: false };
   const saved = await SalaryPayment.findOneAndUpdate({ _id: p._id, status: "declared" }, { $set: set }, { new: true }).lean();
   if (!saved) return res.status(409).json({ message: "Ce versement a déjà reçu une réponse." });
   await notify(io(req), ctx.familyId, kind === "confirm"
-    ? { title: "Salaire reçu", category: "salary", offerId: ctx.offerId, ref: p._id, message: `${a.nameOf(ctx)} confirme avoir reçu ${fcfa(p.amount)}. Le reçu est disponible dans « Ma semaine ».` }
+    ? { title: "Salaire reçu", category: "salary", offerId: ctx.offerId, ref: p._id, message: `${a.nameOf(ctx)} confirme avoir reçu le salaire (échéance du ${t.formatDay(p.dueDate)}). Le reçu est dans « Ma semaine ».` }
     : {
       title: "Salaire non reçu", category: "salary", offerId: ctx.offerId, ref: p._id, priority: "high",
-      message: `${a.nameOf(ctx)} indique ne pas avoir reçu le versement de ${fcfa(p.amount)} du ${t.formatDay(p.paidOn)}. Échangez ensemble ; si besoin, contactez le support ISD depuis « Aide ».`,
+      message: `${a.nameOf(ctx)} indique ne pas avoir reçu le salaire (échéance du ${t.formatDay(p.dueDate)}). Échangez ensemble ; si besoin, contactez le support ISD depuis « Aide ».`,
     });
   emitUpdate(io(req), ctx, "salary", { id: String(p._id) });
   const out = { payment: ser.payment(saved, ctx) };
@@ -167,6 +166,7 @@ router.get("/:offerId/school", auth, a.limits.read, async (req, res) => {
     ]);
     return res.json({
       subjects: (cal?.subjects || []).map((s) => ({ name: s.name, objectives: s.objectives || "" })),
+      subjectsUpdatedBy: cal?.subjectsUpdatedBy || null, subjectsUpdatedAt: cal?.subjectsUpdatedAt || null,
       entries: entries.map(ser.schoolEntry), reports: reports.map(ser.schoolReport), calendar: schoolCalendar.current(),
     });
   } catch (err) {
@@ -181,9 +181,14 @@ router.put("/:offerId/school/subjects", auth, restricted, a.limits.write, async 
     const r = v.readSubjects(req.body);
     if (r.errors) return a.bad(res, r.errors);
     await view.ensureCalendar(ctx);
-    await MissionCalendar.updateOne({ contractId: ctx.contractId }, { $set: { subjects: r.value } });
+    const updatedAt = new Date();
+    await MissionCalendar.updateOne({ contractId: ctx.contractId }, { $set: { subjects: r.value, subjectsUpdatedBy: ctx.role, subjectsUpdatedAt: updatedAt } });
+    await notify(io(req), ctx.otherId, {
+      title: "Matières mises à jour", category: "school", offerId: ctx.offerId,
+      message: `${a.nameOf(ctx)} a mis à jour les matières suivies.`,
+    });
     emitUpdate(io(req), ctx, "school");
-    return res.json({ subjects: r.value });
+    return res.json({ subjects: r.value, updatedBy: ctx.role, updatedAt });
   } catch (err) {
     return a.serverError(res, err, "suivi scolaire");
   }

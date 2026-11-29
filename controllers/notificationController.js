@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Notification = require("../models/Notification");
+const { neutralizeLocked } = require("../services/calendar/notify");
 
 const serverError = (res, where, error) => {
   console.error(where, error);
@@ -33,7 +34,7 @@ exports.getNotifications = async (req, res) => {
     });
 
     res.json({
-      data: notifications,
+      data: await neutralizeLocked(notifications),
       pagination: {
         total,
         page,

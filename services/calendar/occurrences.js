@@ -70,7 +70,12 @@ function computeSlots({ cal, exceptions = [], absences = [], checkIns = [], from
   for (const occ of out) {
     if (!inBounds(occ.date, occ.start, { startDate, endedAt })) continue;
     const c = byKey.get(occ.key);
-    if (c) occ.checkIn = { _id: idOf(c), arrivedAt: c.arrivedAt, leftAt: c.leftAt || null, corrected: (c.corrections || []).length > 0 };
+    if (c) {
+      occ.checkIn = {
+        _id: idOf(c), arrivedAt: c.arrivedAt, leftAt: c.leftAt || null, corrected: (c.corrections || []).length > 0,
+        original: { arrivedAt: c.serverArrivedAt || c.arrivedAt, leftAt: c.serverLeftAt || null },
+      };
+    }
     occ.missed = occ.status === "planned" && !c && now.getTime() > t.instant(occ.date, occ.start).getTime() + MISSED_AFTER_MIN * t.MIN_MS;
     result.push(occ);
   }

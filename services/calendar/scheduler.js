@@ -9,27 +9,27 @@ const os = require("os");
 const crypto = require("crypto");
 const mongoose = require("mongoose");
 const Contract = require("../../models/Contract");
+const Invoice = require("../../models/Invoice");
 const SchedulerLock = require("../../models/SchedulerLock");
 const ReminderLog = require("../../models/ReminderLog");
 const ChildSheet = require("../../models/ChildSheet");
 const DailyLog = require("../../models/DailyLog");
-const CheckIn = require("../../models/CheckIn");
 const SalaryPayment = require("../../models/SalaryPayment");
 const SchoolEntry = require("../../models/SchoolEntry");
 const SchoolReport = require("../../models/SchoolReport");
 const MissionCalendar = require("../../models/MissionCalendar");
 const { stateOf } = require("../engagement");
-const { contextOf, nameOf } = require("./access");
+const { contextOf, nameOf, partiesMatch } = require("./access");
 const t = require("./time");
 const occ = require("./occurrences");
 const view = require("./view");
-const salary = require("./salary");
 const school = require("./school");
 const { notify, prefsOf, inQuietHours } = require("./notify");
 
 const OWNER = `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString("hex")}`;
 const LOCK = "calendar";
-const LOCK_TTL_MS = 55 * 1000;
+// Verrou plus long que le pire passage, et renouvelé après chaque mission traitée.
+const LOCK_TTL_MS = 10 * 60 * 1000;
 const INTERVAL_MS = 60 * 1000;
 const WINDOW_MS = 2 * 60 * 60 * 1000; // un rappel manqué de plus de 2 h n'est plus envoyé
 const CHILD_RETENTION_DAYS = 30;
@@ -39,7 +39,6 @@ const REPORT_MIN = 8 * 60;
 const REMINDER_OFFSET = { at: 0, 15: 15, 60: 60 };
 const hm = (time) => time.replace(":", " h ");
 const plural = (n, one, many) => `${n} ${n > 1 ? many : one}`;
-const fcfa = (n) => `${Number(n).toLocaleString("fr-FR")} FCFA`;
 
 async function acquire(now = new Date()) {
   try {
@@ -53,6 +52,11 @@ async function acquire(now = new Date()) {
     if (err?.code === 11000) return false; // une autre instance détient le verrou
     throw err;
   }
+}
+// Prolonge le verrou pendant un long passage ; false si une autre instance l'a repris.
+async function renew(now = new Date()) {
+  const r = await SchedulerLock.updateOne({ _id: LOCK, owner: OWNER }, { $set: { until: new Date(now.getTime() + LOCK_TTL_MS) } });
+  return (r?.matchedCount ?? 1) > 0;
 }
 const release = () => SchedulerLock.updateOne({ _id: LOCK, owner: OWNER }, { $set: { until: new Date(0) } }).catch(() => {});
 
@@ -73,9 +77,15 @@ async function remind(io, key, userId, payload, now, stats) {
   if (prefs.muted.includes(payload.category)) return false;
   if (inQuietHours(prefs, t.local(now).minutes)) return false;
   if (!(await once(key))) return false;
-  const sent = await notify(io, userId, { ...payload, now });
-  if (sent) stats.sent += 1;
-  return sent;
+  try {
+    await notify(io, userId, { ...payload, now, throwOnError: true });
+  } catch {
+    // Envoi échoué : la clé est rendue pour réessayer au prochain passage.
+    await ReminderLog.deleteOne({ key }).catch(() => {});
+    return false;
+  }
+  stats.sent += 1;
+  return true;
 }
 const inWindow = (now, at) => now >= at && now - at < WINDOW_MS;
 
@@ -115,15 +125,15 @@ async function missionJobs(io, ctx, now, stats, morning) {
       const at = new Date(t.instant(today, o.time).getTime() - REMINDER_OFFSET[o.reminder] * t.MIN_MS);
       if (inWindow(now, at)) {
         await remind(io, `task:${o.taskId}:${today}:remind`, ctx.providerId, {
-          title: `Rappel : ${o.title}`, category: "tasks", offerId: ctx.offerId, ref: o.taskId,
-          message: o.reminder === "at" ? `C'est l'heure : ${o.title}.` : `À ${hm(o.time)} : ${o.title}.`,
+          title: "Rappel de tâche", category: "tasks", offerId: ctx.offerId, ref: o.taskId,
+          message: o.reminder === "at" ? "Une tâche est prévue maintenant." : `Une tâche est prévue à ${hm(o.time)}.`,
         }, now, stats);
       }
     }
     if (inWindow(now, lateAlertAt(o, slotsToday, today))) {
       await remind(io, `task:${o.taskId}:${today}:late`, ctx.providerId, {
         title: "Tâche en retard", category: "tasks", offerId: ctx.offerId, ref: o.taskId,
-        message: `« ${o.title} » n'est pas encore terminée. Mettez à jour son statut quand c'est fait.`,
+        message: "Une tâche du jour n'est pas encore terminée. Mettez à jour son statut quand c'est fait.",
       }, now, stats);
     }
   }
@@ -160,14 +170,9 @@ async function missionJobs(io, ctx, now, stats, morning) {
       if (!j) continue;
       const paid = await SalaryPayment.findOne({ contractId: ctx.contractId, dueDate: due, status: { $in: ["declared", "received"] } }).select("_id").lean();
       if (paid) continue;
-      const period = salary.periodOf(data.schedule, due);
-      const checkIns = await CheckIn.find({ contractId: ctx.contractId, date: { $gte: period.periodFrom, $lte: period.periodTo } }).lean();
-      const terms = ctx.contract.terms || {};
-      const est = salary.estimate({ unit: terms.unit || "month", agreedPrice: terms.agreedPrice, frequency: data.schedule.frequency, checkIns });
-      const amount = est.amount ? ` Estimation : ${fcfa(est.amount)}, à vérifier ensemble.` : "";
       await remind(io, `salary:${ctx.contractId}:${due}:${j}`, ctx.familyId, {
         title: j === "j" ? "Salaire à verser aujourd'hui" : "Salaire à verser dans 2 jours", category: "salary", offerId: ctx.offerId, ref: due,
-        message: `Échéance du salaire de ${who} le ${t.formatDay(due)}.${amount} ISD n'intervient pas dans ce paiement.`,
+        message: `Échéance du salaire de ${who} le ${t.formatDay(due)}. L'estimation est dans « Ma semaine ». ISD n'intervient pas dans ce paiement.`,
       }, now, stats);
     }
   }
@@ -181,34 +186,52 @@ async function missionJobs(io, ctx, now, stats, morning) {
     ]);
     if (entries.length) {
       const report = school.buildReport({ month, entries, subjects: cal?.subjects || [] });
-      let created = false;
       try {
         await SchoolReport.create({ ...report, contractId: ctx.contractId, offerId: ctx.offerId });
-        created = true;
       } catch (err) {
-        if (err?.code !== 11000) throw err;
+        if (err?.code !== 11000) throw err; // déjà créé (autre passage) : on n'envoie que les alertes manquantes
       }
-      if (created) {
-        const msg = `${plural(report.sessions, "séance", "séances")} en ${new Date(`${month}-15T12:00:00Z`).toLocaleDateString("fr-FR", { month: "long", timeZone: "UTC" })}. ${report.priorities[0]}`;
-        for (const userId of [ctx.familyId, ctx.providerId]) {
-          if (await notify(io, userId, { title: "Bilan du mois", category: "school", offerId: ctx.offerId, ref: month, message: msg, now })) stats.sent += 1;
-        }
+      const monthName = new Date(`${month}-15T12:00:00Z`).toLocaleDateString("fr-FR", { month: "long", timeZone: "UTC" });
+      for (const userId of [ctx.familyId, ctx.providerId]) {
+        await remind(io, `school:${ctx.contractId}:${month}:${userId}`, userId, {
+          title: "Bilan du mois", category: "school", offerId: ctx.offerId, ref: month,
+          message: `Le bilan de ${monthName} est disponible dans « Ma semaine ».`,
+        }, now, stats);
       }
     }
   }
 }
 
-// Fiches enfant : supprimées 30 jours après la fin effective (ou si la mission a disparu).
+// Fiches enfant : supprimées 30 jours après la fin effective (ou si la mission a disparu) ;
+// expireAt (index TTL) posé dès qu'une fin est connue, seconde sécurité si ce passage ne tourne pas.
+const retentionEnd = (endedAt) => new Date(new Date(endedAt).getTime() + CHILD_RETENTION_DAYS * t.DAY_MS);
 async function purgeChildSheets(now = new Date()) {
-  const sheets = await ChildSheet.find({}).select("_id contractId").lean();
+  const sheets = await ChildSheet.find({}).select("_id contractId expireAt").lean();
   let purged = 0;
   for (const s of sheets) {
     const c = await Contract.findById(s.contractId).select("endedAt").lean();
-    const expired = !c || (c.endedAt && new Date(c.endedAt).getTime() + CHILD_RETENTION_DAYS * t.DAY_MS <= now.getTime());
+    const expired = !c || (c.endedAt && retentionEnd(c.endedAt) <= now);
     if (expired) {
       const r = await ChildSheet.deleteOne({ _id: s._id });
       purged += r?.deletedCount || 0;
+    } else if (c.endedAt && (!s.expireAt || new Date(s.expireAt).getTime() !== retentionEnd(c.endedAt).getTime())) {
+      await ChildSheet.updateOne({ _id: s._id }, { $set: { expireAt: retentionEnd(c.endedAt) } });
     }
+  }
+  return purged;
+}
+
+// Résumés du jour (données sur des mineurs) : contenu effacé 30 jours après la fin effective ;
+// seul le nombre de résumés reste (index TTL impossible ici : il supprimerait aussi ce décompte).
+const LOG_CONTENT_RESET = { meals: null, napMinutes: null, mood: null, activities: [], incidents: "", notions: "", homework: null, difficulty: null, note: "" };
+async function purgeDailyLogs(now = new Date()) {
+  const ids = await DailyLog.distinct("contractId", { contentPurgedAt: null });
+  let purged = 0;
+  for (const id of ids) {
+    const c = await Contract.findById(id).select("endedAt").lean();
+    if (c && !(c.endedAt && retentionEnd(c.endedAt) <= now)) continue;
+    const r = await DailyLog.updateMany({ contractId: id, contentPurgedAt: null }, { $set: { ...LOG_CONTENT_RESET, contentPurgedAt: now } });
+    purged += r?.modifiedCount || 0;
   }
   return purged;
 }
@@ -225,8 +248,11 @@ async function tick(io, now = new Date(), { force = false } = {}) {
       "acceptedAt.family": { $ne: null }, "acceptedAt.provider": { $ne: null },
       $or: [{ endedAt: null }, { endedAt: { $gt: since } }],
     }).lean();
+    const invoices = contracts.length ? await Invoice.find({ offerId: { $in: contracts.map((c) => c.offerId) } }).select("offerId family provider status").lean() : [];
+    const invoiceOf = new Map(invoices.map((i) => [String(i.offerId), i]));
     const morning = new Map();
     for (const contract of contracts) {
+      if (!partiesMatch(invoiceOf.get(String(contract.offerId)), contract)) continue; // même contrôle que les routes
       const state = stateOf(contract, now);
       if (state === "ended") {
         // Fin de préavis atteinte sans action : les parties quittent le calendrier en temps réel.
@@ -240,8 +266,9 @@ async function tick(io, now = new Date(), { force = false } = {}) {
       try {
         await missionJobs(io, contextOf({ invoice: null, contract, role: "family", state, now }), now, stats, morning);
       } catch (err) {
-        console.error("planificateur calendrier (mission) :", err?.name || "erreur", err?.message || "");
+        console.error("planificateur calendrier (mission) :", err?.name || "erreur", err?.code || "");
       }
+      if (!(await renew(now))) { stats.lost = true; break; } // verrou repris par une autre instance
     }
     const L = t.local(now);
     if (L.minutes >= MORNING_MIN && L.minutes < 10 * 60) {
@@ -255,6 +282,7 @@ async function tick(io, now = new Date(), { force = false } = {}) {
     }
     if (force || now.getTime() - lastPurge > 60 * 60 * 1000) {
       stats.purged = await purgeChildSheets(now);
+      stats.logsPurged = await purgeDailyLogs(now);
       lastPurge = now.getTime();
     }
   } finally {
@@ -267,7 +295,7 @@ let timer = null;
 function start(io, { intervalMs = INTERVAL_MS } = {}) {
   // Jamais en test (NODE_ENV=test ou lanceur node --test), ni si coupé sur cette instance.
   if (process.env.NODE_ENV === "test" || process.env.NODE_TEST_CONTEXT || process.env.CALENDAR_SCHEDULER === "0" || timer) return null;
-  const run = () => tick(io).catch((err) => console.error("planificateur calendrier :", err?.name || "erreur", err?.message || ""));
+  const run = () => tick(io).catch((err) => console.error("planificateur calendrier :", err?.name || "erreur", err?.code || ""));
   setTimeout(run, 10 * 1000).unref();
   timer = setInterval(run, intervalMs);
   timer.unref();
@@ -275,4 +303,4 @@ function start(io, { intervalMs = INTERVAL_MS } = {}) {
 }
 function stop() { if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, tick, lateAlertAt, acquire, release, once, purgeChildSheets, OWNER, CHILD_RETENTION_DAYS };
+module.exports = { start, stop, tick, lateAlertAt, acquire, renew, release, once, purgeChildSheets, purgeDailyLogs, LOCK_TTL_MS, OWNER, CHILD_RETENTION_DAYS };

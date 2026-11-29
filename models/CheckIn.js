@@ -9,8 +9,13 @@ const checkInSchema = new Schema(
     date: { type: String, required: true },
     slotStart: { type: String, required: true },
     slotEnd: { type: String, required: true },
+    // Heures retenues (éventuellement corrigées, à ± 3 h des heures serveur, 3 corrections au plus).
     arrivedAt: { type: Date, required: true },
     leftAt: { type: Date, default: null },
+    // Heures serveur d'origine : posées une seule fois (arrivée à la création, départ au pointage),
+    // jamais modifiées par une correction. La famille voit les deux.
+    serverArrivedAt: { type: Date, required: true, immutable: true },
+    serverLeftAt: { type: Date, default: null },
     corrections: {
       type: [new Schema({
         field: { type: String, enum: ["arrivedAt", "leftAt"], required: true },

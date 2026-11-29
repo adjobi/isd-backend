@@ -7,11 +7,13 @@ const { Server } = require("socket.io");
 dotenv.config();
 
 // Configuration vérifiée avant tout : en production, on refuse de démarrer si elle est dangereuse.
-const { checkEnv, corsOrigins, isProd } = require("./config/env");
+const { checkEnv, corsOrigins, isProd, isFatal } = require("./config/env");
 const envProblems = checkEnv();
 if (envProblems.length) {
   envProblems.forEach((p) => console.error("❌ Configuration :", p));
-  if (isProd()) process.exit(1);
+  // Production : toute configuration dangereuse ; partout : clé de la fiche enfant absente
+  // hors développement (NODE_ENV=development) et tests.
+  if (isProd() || envProblems.some(isFatal)) process.exit(1);
 }
 
 const connectDB = require("./config/db");

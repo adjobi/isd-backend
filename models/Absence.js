@@ -14,9 +14,12 @@ const absenceSchema = new Schema(
     message: { type: String, default: "" },
     status: { type: String, enum: ["declared", "proposed", "accepted", "declined", "cancelled"], required: true },
     respondedAt: { type: Date, default: null },
+    // Absence en vigueur (déclarée, proposée ou acceptée) : pas deux fois la même (index unique partiel).
+    active: { type: Boolean, default: true },
   },
   { timestamps: true }
 );
 absenceSchema.index({ contractId: 1, from: 1 });
+absenceSchema.index({ contractId: 1, by: 1, kind: 1, from: 1 }, { unique: true, partialFilterExpression: { active: true } });
 
 module.exports = mongoose.model("Absence", absenceSchema);

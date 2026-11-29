@@ -15,7 +15,8 @@ const { notify, emitUpdate } = require("../../services/calendar/notify");
 const router = a.params(express.Router());
 const io = (req) => req.app.get("io");
 const STATUS_DAYS_BACK = 7;
-const when = (task) => `${t.formatDay(task.date)}${task.time ? ` à ${task.time.replace(":", " h ")}` : ""}`;
+// Alertes neutres : jamais le titre, les précisions ni la note d'une tâche (le contenu reste dans le calendrier).
+const when = (task) => t.formatDay(task.date);
 
 async function loadTask(ctx, req, res) {
   const task = await MissionTask.findOne({ _id: req.params.taskId, contractId: ctx.contractId }).lean();
@@ -61,7 +62,7 @@ router.post("/:offerId/tasks", auth, restricted, a.limits.write, async (req, res
     const plain = task.toObject ? task.toObject() : task;
     await notify(io(req), ctx.providerId, {
       title: "Nouvelle tâche", category: "tasks", offerId: ctx.offerId, ref: plain._id,
-      message: `${a.nameOf(ctx)} a ajouté une tâche : ${plain.title} (${when(plain)}).`,
+      message: `${a.nameOf(ctx)} a ajouté une tâche pour ${when(plain)}.`,
     });
     emitUpdate(io(req), ctx, "task", { id: String(plain._id), date: plain.date });
     return res.status(201).json({ task: ser.task(plain) });
@@ -93,7 +94,7 @@ router.patch("/:offerId/tasks/:taskId", auth, restricted, a.limits.write, async 
     if (!updated) return res.status(409).json({ message: "Cette tâche vient d'être modifiée. Rechargez et réessayez." });
     await notify(io(req), ctx.providerId, {
       title: "Tâche modifiée", category: "tasks", offerId: ctx.offerId, ref: task._id,
-      message: `${a.nameOf(ctx)} a modifié la tâche : ${updated.title} (${when(updated)}).`,
+      message: `${a.nameOf(ctx)} a modifié une tâche (${when(updated)}).`,
     });
     emitUpdate(io(req), ctx, "task", { id: String(task._id) });
     return res.json({ task: ser.task(updated) });
@@ -121,7 +122,7 @@ router.delete("/:offerId/tasks/:taskId", auth, restricted, a.limits.write, async
     if (!updated) return res.status(409).json({ message: "Cette tâche vient d'être modifiée. Rechargez et réessayez." });
     await notify(io(req), ctx.providerId, {
       title: "Tâche supprimée", category: "tasks", offerId: ctx.offerId, ref: task._id,
-      message: `${a.nameOf(ctx)} a retiré la tâche : ${task.title}.`,
+      message: `${a.nameOf(ctx)} a retiré une tâche.`,
     });
     emitUpdate(io(req), ctx, "task", { id: String(task._id) });
     return res.json({ task: ser.task(updated) });
@@ -158,7 +159,7 @@ router.put("/:offerId/tasks/:taskId/occurrences/:date", auth, restricted, a.limi
     if (changed && r.value.status === "terminee") {
       await notify(io(req), ctx.familyId, {
         title: "Tâche terminée", category: "tasks", offerId: ctx.offerId, ref: task._id,
-        message: `${a.nameOf(ctx)} a terminé : ${task.title}${saved.note ? ` — « ${saved.note} »` : ""}.`,
+        message: `${a.nameOf(ctx)} a terminé une tâche (${t.formatDay(date)}).`,
       });
     }
     emitUpdate(io(req), ctx, "task_status", { id: String(task._id), date });

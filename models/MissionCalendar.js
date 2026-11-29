@@ -49,6 +49,8 @@ const missionCalendarSchema = new Schema(
       type: [new Schema({ name: { type: String, required: true }, objectives: { type: String, default: "" } }, { _id: false })],
       default: [],
     },
+    subjectsUpdatedBy: { type: String, enum: ["family", "provider", null], default: null },
+    subjectsUpdatedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

@@ -297,10 +297,9 @@ function readChildren(body) {
     else if (people.length > 6) e.pickupPeople = "6 personnes autorisées maximum.";
     else {
       child.pickupPeople = people.map((p) => ({ firstName: clean(p?.firstName), relation: clean(p?.relation) }));
+      // Coordonnées permises ici (échangées légitimement pendant la mission) : seulement des longueurs.
       for (const p of child.pickupPeople) {
-        if (/\d/.test(p.firstName + p.relation) || /@/.test(p.firstName + p.relation)) {
-          e.pickupPeople = "Personnes autorisées : prénom et lien seulement, sans numéro (les coordonnées sont dans « Contacts »).";
-        } else if (!p.firstName || p.firstName.length > 40 || p.relation.length > 40) {
+        if (!p.firstName || p.firstName.length > 40 || p.relation.length > 40) {
           e.pickupPeople = "Personne autorisée : prénom (1 à 40 caractères) et lien (40 maximum).";
         }
       }

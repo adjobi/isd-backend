@@ -15,8 +15,9 @@ const [Invoice, Contract, User, Notification, AdminLog, MissionCalendar, PlanExc
   ChildSheet, Absence, SalaryPayment, SchoolEntry, SchoolReport, PersonalEvent, CalendarPreference] = ["Invoice", "Contract", "User", "Notification",
   "AdminLog", "MissionCalendar", "PlanException", "MissionTask", "TaskOccurrence", "CheckIn", "DailyLog", "ChildSheet", "Absence", "SalaryPayment",
   "SchoolEntry", "SchoolReport", "PersonalEvent", "CalendarPreference"].map(M);
+const ChildConsentLog = M("ChildConsentLog");
 const MODELS = [Invoice, Contract, User, Notification, AdminLog, MissionCalendar, PlanException, MissionTask, TaskOccurrence, CheckIn, DailyLog,
-  ChildSheet, Absence, SalaryPayment, SchoolEntry, SchoolReport, PersonalEvent, CalendarPreference];
+  ChildSheet, Absence, SalaryPayment, SchoolEntry, SchoolReport, PersonalEvent, CalendarPreference, ChildConsentLog];
 
 const emitted = [];
 const io = { to: (room) => ({ emit: (event, data) => emitted.push({ room, event, data }) }) };
@@ -71,6 +72,7 @@ const as = (id, method, url, body) => {
   const r = request(app)[method](url).set("Authorization", `Bearer ${tokenOf(id)}`);
   return body ? r.send(body) : r;
 };
+const titles2 = (userId) => db.all(Notification).filter((n) => n.userId === userId).map((n) => n.title);
 const notes = (userId) => db.all(Notification).filter((n) => n.userId === userId);
 const events = (name) => emitted.filter((e) => e.event === name);
 const base = `/api/missions/${OFFER}`;
@@ -248,7 +250,7 @@ describe("Tâches", () => {
     const id = r.body.task._id;
     assert.deepEqual(r.body.task.history.map((h) => [h.by, h.action]), [["family", "created"]]);
     assert.equal(notes(PROVIDER)[0].title, "Nouvelle tâche");
-    assert.match(notes(PROVIDER)[0].message, /Donner le bain \(mercredi 2 décembre à 18 h 00\)/);
+    assert.equal(notes(PROVIDER)[0].message, "Marie a ajouté une tâche pour mercredi 2 décembre.", "neutre : jamais le titre");
     assert.equal((await as(FAMILY, "put", `${base}/tasks/${id}/occurrences/${TODAY}`, { status: "terminee" })).status, 403);
     let s = await as(PROVIDER, "put", `${base}/tasks/${id}/occurrences/${TODAY}`, { status: "en_cours" });
     assert.equal(s.status, 200);
@@ -324,11 +326,29 @@ describe("Pointage sans GPS", () => {
     assert.equal(c.status, 400);
     const ok = await as(PROVIDER, "patch", `${base}/checkins/${l.body.checkIn._id}`, { leftAt: "17:00", reason: "Parti à l'heure, pointé en retard" });
     assert.equal(ok.body.checkIn.leftAt, "2026-12-02T17:00:00.000Z");
+    assert.deepEqual(ok.body.checkIn.original, { arrivedAt: NOW.toISOString(), leftAt: "2026-12-02T17:05:00.000Z" }, "heures serveur d'origine visibles");
+    assert.equal(ok.body.checkIn.corrected, true);
+    assert.equal(ok.body.checkIn.correctionsLeft, 2);
     assert.equal(ok.body.checkIn.corrections[0].reason, "Parti à l'heure, pointé en retard");
     assert.equal(notes(FAMILY).at(-1).title, "Pointage corrigé");
-    assert.equal((await as(PROVIDER, "patch", `${base}/checkins/${l.body.checkIn._id}`, { leftAt: "06:00", reason: "Correction test" })).body.message, "Le départ doit être après l'arrivée.");
+    assert.equal(notes(FAMILY).at(-1).message, "Awa a corrigé son pointage du mercredi 2 décembre.", "neutre : jamais le motif");
+    const far = await as(PROVIDER, "patch", `${base}/checkins/${l.body.checkIn._id}`, { arrivedAt: "03:00", reason: "Arrivée bien plus tôt" });
+    assert.equal(far.body.message, "Correction limitée à 3 h autour de l'heure pointée.");
+    assert.equal((await as(PROVIDER, "patch", `${base}/checkins/${l.body.checkIn._id}`, { leftAt: "20:30", reason: "Bien plus tard" })).body.message, "Correction limitée à 3 h autour de l'heure pointée.");
+    const cal = await as(FAMILY, "get", `${base}/calendar?from=${TODAY}&to=${TODAY}`);
+    assert.equal(cal.body.occurrences[0].checkIn.original.leftAt, "2026-12-02T17:05:00.000Z");
+    assert.equal(cal.body.occurrences[0].checkIn.leftAt, "2026-12-02T17:00:00.000Z");
     const list = await as(FAMILY, "get", `${base}/checkins`);
     assert.deepEqual(list.body.totals, { days: 1, minutes: 605 });
+    await as(PROVIDER, "patch", `${base}/checkins/${l.body.checkIn._id}`, { arrivedAt: "07:00", reason: "Arrivée exacte" });
+    const third = await as(PROVIDER, "patch", `${base}/checkins/${l.body.checkIn._id}`, { leftAt: "17:02", reason: "Départ exact" });
+    assert.equal(third.body.checkIn.correctionsLeft, 0);
+    const fourth = await as(PROVIDER, "patch", `${base}/checkins/${l.body.checkIn._id}`, { leftAt: "17:01", reason: "Encore une fois" });
+    assert.equal(fourth.status, 409);
+    assert.deepEqual(fourth.body, { code: "corrections_limit", message: "3 corrections maximum pour ce pointage." });
+    const [stored] = db.all(CheckIn);
+    assert.equal(stored.corrections.length, 3, "aucune correction effacée");
+    assert.deepEqual([stored.serverArrivedAt.toISOString(), stored.serverLeftAt.toISOString()], [NOW.toISOString(), "2026-12-02T17:05:00.000Z"], "heures serveur jamais modifiées");
   });
 
   test("trop tôt, pas de créneau, absence déclarée, départ sans arrivée", async () => {
@@ -376,15 +396,20 @@ describe("Fiche enfant : chiffrée, consentement, jamais à l'admin, jamais jour
   test("consentement exigé la première fois ; stockage chiffré ; lecture par les deux parties", async () => {
     setup();
     const g = await as(FAMILY, "get", `${base}/child-sheet`);
-    assert.deepEqual(g.body, { sheet: null, unreadable: false, emergency: [{ label: "SAMU", number: "185" }, { label: "Sapeurs-pompiers", number: "180" }], consentRequired: true });
+    assert.deepEqual(g.body, {
+      sheet: null, unreadable: false, emergency: [{ label: "SAMU", number: "185" }, { label: "Sapeurs-pompiers", number: "180" }], consentRequired: true,
+      consent: { version: "2026-11", text: "J'accepte qu'ISD conserve ces informations chiffrées, visibles uniquement par moi et le prestataire pendant la mission, et supprimées 30 jours après sa fin." },
+    });
     assert.equal((await as(FAMILY, "put", `${base}/child-sheet`, { children: [CHILD] })).body.errors.consent, "Merci de confirmer votre accord pour enregistrer ces informations.");
     assert.equal((await as(PROVIDER, "put", `${base}/child-sheet`, { consent: true, children: [CHILD] })).status, 403);
     const r = await as(FAMILY, "put", `${base}/child-sheet`, { consent: true, children: [CHILD] });
     assert.equal(r.status, 200);
     assert.equal(r.body.sheet.children[0].allergies, "Arachide (choc anaphylactique)");
     const [stored] = db.all(ChildSheet);
-    assert.ok(stored.consentAt && stored.consentVersion);
-    assert.ok(stored.data.startsWith("v1.") && !stored.data.includes("Arachide"), "chiffré au repos");
+    assert.ok(stored.consentAt && stored.consentVersion === "2026-11");
+    assert.equal(stored.consentBy, FAMILY);
+    assert.equal(stored.consentTextHash, require("crypto").createHash("sha256").update(g.body.consent.text, "utf8").digest("hex"));
+    assert.ok(stored.data.startsWith("v2.") && !stored.data.includes("Arachide"), "chiffré au repos");
     assert.ok(!JSON.stringify(db.all(Notification)).includes("Arachide"), "jamais dans une notification");
     assert.equal(notes(PROVIDER)[0].title, "Fiche enfant mise à jour");
     const p = await as(PROVIDER, "get", `${base}/child-sheet`);
@@ -394,9 +419,29 @@ describe("Fiche enfant : chiffrée, consentement, jamais à l'admin, jamais jour
     const second = await as(FAMILY, "put", `${base}/child-sheet`, { children: [{ ...CHILD, age: 5 }] });
     assert.equal(second.status, 200, "consentement déjà donné");
     const num = await as(FAMILY, "put", `${base}/child-sheet`, { children: [{ ...CHILD, pickupPeople: [{ firstName: "Adjoua", relation: "07 01 02 03 04" }] }] });
-    assert.match(num.body.message, /sans numéro/);
+    assert.equal(num.status, 200, "numéro accepté pendant la mission");
     assert.equal((await as(FAMILY, "delete", `${base}/child-sheet`)).body.deleted, true);
     assert.equal(db.all(ChildSheet).length, 0);
+    const log = db.all(ChildConsentLog);
+    assert.deepEqual(log.map((x) => x.action), ["given", "withdrawn"]);
+    const allowed = new Set(["__v", "_id", "action", "at", "contractId", "offerId", "textHash", "userId", "version"]);
+    for (const x of log) assert.deepEqual(Object.keys(x).filter((k) => !allowed.has(k)), [], "aucun champ de contenu");
+    assert.ok(!JSON.stringify(log).includes("Arachide"), "journal sans contenu");
+  });
+
+  test("consentement redemandé si la version du texte change ; personnes autorisées avec numéro acceptées ; expireAt en préavis", async () => {
+    setup({ contract: { endedAt: new Date("2026-12-10T00:00:00Z"), endReason: "notice" } });
+    db.seed(ChildSheet, { contractId: CONTRACT, offerId: OFFER, data: "v2.x.y.z.w", consentAt: new Date("2026-10-01"), consentVersion: "2026-01", consentBy: FAMILY, consentTextHash: "ancien" });
+    assert.equal((await as(FAMILY, "get", `${base}/child-sheet`)).body.consentRequired, true);
+    const kid = { firstName: "Léa", age: 4, pickupPeople: [{ firstName: "Adjoua", relation: "Tante, 07 01 02 03 04" }] };
+    assert.equal((await as(FAMILY, "put", `${base}/child-sheet`, { children: [kid] })).body.errors.consent, "Merci de confirmer votre accord pour enregistrer ces informations.");
+    const r = await as(FAMILY, "put", `${base}/child-sheet`, { consent: true, children: [kid] });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.sheet.children[0].pickupPeople[0].relation, "Tante, 07 01 02 03 04");
+    assert.equal(r.body.sheet.consentVersion, "2026-11");
+    assert.deepEqual(db.all(ChildConsentLog).map((x) => x.action), ["renewed"]);
+    assert.equal(db.all(ChildSheet)[0].expireAt.toISOString(), "2027-01-09T00:00:00.000Z", "fin + 30 jours");
+    assert.equal((await as(FAMILY, "get", `${base}/child-sheet`)).body.consentRequired, false);
   });
 
   test("erreur serveur : rien du contenu dans les journaux", async () => {
@@ -414,6 +459,7 @@ describe("Fiche enfant : chiffrée, consentement, jamais à l'admin, jamais jour
     setup();
     await as(FAMILY, "put", `${base}/child-sheet`, { consent: true, children: [CHILD] });
     await as(FAMILY, "post", `${base}/tasks`, { title: "Sieste", date: TODAY, icon: "nap" });
+    db.seed(DailyLog, { contractId: CONTRACT, offerId: OFFER, date: TODAY, kind: "nanny", mood: "triste", incidents: "Chute dans l'escalier", note: "Pleurs" });
     const desc = Object.getOwnPropertyDescriptor(mongoose.connection, "readyState");
     Object.defineProperty(mongoose.connection, "readyState", { get: () => 1, configurable: true });
     try {
@@ -421,8 +467,9 @@ describe("Fiche enfant : chiffrée, consentement, jamais à l'admin, jamais jour
       assert.equal(r.status, 200);
       assert.equal(r.body.calendar.tasks[0].title, "Sieste");
       assert.equal(r.body.calendar.plan.current.slots.length, 1);
+      assert.deepEqual(r.body.calendar.logs, { count: 1 }, "résumés du jour : nombre seulement");
       const raw = JSON.stringify(r.body);
-      for (const secret of ["Arachide", "Ventoline", "Adjoua", "childSheet", "child"]) assert.ok(!raw.includes(secret), secret);
+      for (const secret of ["Arachide", "Ventoline", "Adjoua", "childSheet", "child", "Chute", "Pleurs", "triste"]) assert.ok(!raw.includes(secret), secret);
     } finally {
       if (desc) Object.defineProperty(mongoose.connection, "readyState", desc); else delete mongoose.connection.readyState;
     }
@@ -440,8 +487,8 @@ describe("Absences et congés", () => {
     const n = notes(FAMILY)[0];
     assert.equal(n.title, "Absence signalée");
     assert.equal(n.priority, "high");
-    assert.match(n.message, /du jeudi 3 décembre au vendredi 4 décembre \(maladie\)/);
-    assert.match(n.message, /remplacement/);
+    assert.equal(n.message, "Awa a signalé une absence du jeudi 3 décembre au vendredi 4 décembre. Si besoin, la garantie ISD permet de demander un remplacement.");
+    assert.ok(!/maladie|Fièvre/.test(JSON.stringify(db.all(Notification))), "ni motif médical ni message");
     const g = await as(FAMILY, "get", `${base}/absences`);
     assert.deepEqual(g.body.replacement, { allowed: true });
     const cal = await as(FAMILY, "get", `${base}/calendar?from=2026-12-03&to=2026-12-04`);
@@ -636,5 +683,105 @@ describe("« Ma semaine » : toutes les missions, Aujourd'hui, événements priv
     assert.equal(n.room, `user:${PROVIDER}`);
     assert.deepEqual(n.data, { title: "Nouvelle tâche", message: notes(PROVIDER)[0].message, category: "tasks", offerId: OFFER, kind: "calendar" });
     assert.deepEqual(events("calendar:update")[0].data, { offerId: OFFER, kind: "task", id: db.all(MissionTask)[0]._id, date: TODAY });
+  });
+
+  test("activeMissions : facture non réglée ou parties différentes = mission absente de « Ma semaine »", async () => {
+    setup();
+    secondMission();
+    await Invoice.updateOne({ offerId: OFFER2 }, { $set: { status: "pending" } });
+    assert.deepEqual((await as(FAMILY, "get", "/api/calendar")).body.missions.map((m) => m.mission.offerId), [OFFER]);
+    await Invoice.updateOne({ offerId: OFFER2 }, { $set: { status: "paid", provider: PROVIDER } });
+    assert.deepEqual((await as(FAMILY, "get", "/api/calendar")).body.missions.map((m) => m.mission.offerId), [OFFER], "parties différentes");
+    assert.deepEqual((await as(FAMILY, "get", "/api/calendar/today")).body.missions.map((m) => m.offerId), [OFFER]);
+  });
+});
+
+describe("Notifications du calendrier : neutres, et réduites à une ligne une fois la mission terminée", () => {
+  test("aucun texte saisi, motif ni montant dans les notifications", async () => {
+    setup({ serviceType: "tutor" });
+    const t1 = await as(FAMILY, "post", `${base}/tasks`, { title: "Réviser les tables de 7", details: "Secret de famille", date: TODAY, icon: "math" });
+    await as(PROVIDER, "put", `${base}/tasks/${t1.body.task._id}/occurrences/${TODAY}`, { status: "terminee", note: "Note très personnelle" });
+    await as(PROVIDER, "post", `${base}/absences`, { kind: "absence", from: "2026-12-03", reason: "maladie", message: "Paludisme" });
+    await as(FAMILY, "post", `${base}/absences`, { kind: "day_off", from: "2026-12-07", message: "Enterrement au village" });
+    await as(FAMILY, "put", `${base}/salary/schedule`, { frequency: "monthly", dayOfMonth: 5 });
+    const p = await as(FAMILY, "post", `${base}/salary/payments`, { dueDate: "2026-12-05", amount: 61234, method: "mobile_money" });
+    await as(PROVIDER, "post", `${base}/salary/payments/${p.body.payment._id}/dispute`, { message: "Rien vu" });
+    await as(PROVIDER, "put", `${base}/school/subjects`, { subjects: [{ name: "Maths", objectives: "Objectif confidentiel" }] });
+    const all = JSON.stringify([db.all(Notification), events("calendar:notification")]);
+    for (const secret of ["Réviser", "Secret", "personnelle", "maladie", "Paludisme", "Enterrement", "61", "FCFA", "Mobile Money", "Rien vu", "confidentiel"]) {
+      assert.ok(!all.includes(secret), secret);
+    }
+    assert.ok(titles2(FAMILY).includes("Matières mises à jour"), "l'autre partie est prévenue");
+    const cal = db.all(MissionCalendar)[0];
+    assert.equal(cal.subjectsUpdatedBy, "provider");
+    assert.ok(cal.subjectsUpdatedAt);
+    const school = await as(FAMILY, "get", `${base}/school`);
+    assert.equal(school.body.subjectsUpdatedBy, "provider");
+  });
+
+  test("GET /api/notifications : mission terminée → titre et message neutres", async () => {
+    setup();
+    db.seed(Notification, [
+      { userId: FAMILY, title: "Rappel : Donner le Doliprane", message: "Ancien texte avec un détail", type: "system_alert", metadata: { offerId: OFFER, kind: "calendar", category: "tasks", ref: "x" } },
+      { userId: FAMILY, title: "Facture ISD disponible", message: "Montant : 12 000 FCFA", type: "chat_message", metadata: { offerId: OFFER } },
+    ]);
+    let r = await as(FAMILY, "get", "/api/notifications");
+    assert.ok(r.body.data.some((n) => n.title === "Rappel : Donner le Doliprane"), "mission en cours : inchangée");
+    await Contract.updateOne({ _id: CONTRACT }, { $set: { endedAt: new Date(NOW.getTime() - DAY) } });
+    r = await as(FAMILY, "get", "/api/notifications");
+    const cal = r.body.data.find((n) => n.metadata.kind === "calendar");
+    assert.deepEqual([cal.title, cal.message], ["Calendrier de mission", "Mission terminée : le calendrier est archivé."]);
+    assert.deepEqual(cal.metadata, { kind: "calendar", offerId: OFFER, category: "tasks", locked: true });
+    assert.ok(!JSON.stringify(r.body).includes("Doliprane"));
+    assert.ok(r.body.data.some((n) => n.title === "Facture ISD disponible"), "les autres notifications ne changent pas");
+  });
+
+  test("texte push neutre prêt pour la build de production", () => {
+    const { PUSH_TEXT } = require("../services/calendar/notify");
+    assert.deepEqual(PUSH_TEXT, { title: "ISD", body: "Du nouveau dans « Ma semaine »." });
+    assert.ok(Object.isFrozen(PUSH_TEXT));
+  });
+});
+
+describe("Garde-fous en base et journaux", () => {
+  test("index uniques partiels : un seul versement en vigueur par échéance, pas deux fois la même absence", async () => {
+    const sp = SalaryPayment.schema.indexes().find(([k]) => k.contractId && k.dueDate);
+    assert.deepEqual(sp[1].partialFilterExpression, { active: true });
+    assert.equal(sp[1].unique, true);
+    const ab = Absence.schema.indexes().find(([k, o]) => o.unique);
+    assert.deepEqual(Object.keys(ab[0]), ["contractId", "by", "kind", "from"]);
+    setup();
+    await SalaryPayment.create({ contractId: CONTRACT, offerId: OFFER, dueDate: TODAY, amount: 1, method: "cash", paidOn: TODAY, declaredAt: new Date() });
+    mock.method(SalaryPayment, "findOne", () => ({ lean: async () => null })); // course : la vérification préalable ne voit rien
+    const r = await as(FAMILY, "post", `${base}/salary/payments`, { dueDate: TODAY, amount: 60000, method: "cash" });
+    assert.equal(r.status, 409);
+    assert.equal(r.body.message, "Ce versement est déjà enregistré.");
+    mock.restoreAll();
+    mock.timers.reset();
+    setup();
+    await Absence.create({ contractId: CONTRACT, offerId: OFFER, kind: "absence", by: "provider", from: "2026-12-03", to: "2026-12-03", reason: "autre", status: "declared" });
+    mock.method(Absence, "findOne", () => ({ lean: async () => null }));
+    const a = await as(PROVIDER, "post", `${base}/absences`, { kind: "absence", from: "2026-12-03", reason: "maladie" });
+    assert.equal(a.status, 409);
+    assert.equal(a.body.message, "Une absence est déjà enregistrée sur ces dates.");
+  });
+
+  test("pointage impossible sur un planning seulement proposé", async () => {
+    setup({ plan: false });
+    await as(FAMILY, "put", `${base}/plan`, { slots: [{ days: [1, 2, 3, 4, 5], start: "07:00", end: "17:00" }], effectiveFrom: TODAY });
+    const r = await as(PROVIDER, "post", `${base}/checkins`, { action: "arrive" });
+    assert.equal(r.status, 409);
+    assert.equal(r.body.message, "Le planning n'est pas encore confirmé : pointage impossible.");
+  });
+
+  test("erreurs : nom et code seulement, jamais err.message", async () => {
+    setup();
+    const logged = [];
+    mock.method(console, "error", (...args) => logged.push(args.map(String).join(" ")));
+    mock.method(MissionTask, "create", async () => { const e = new Error("Validation failed: title « Donner le Doliprane »"); e.name = "ValidationError"; throw e; });
+    const r = await as(FAMILY, "post", `${base}/tasks`, { title: "Donner le Doliprane", date: TODAY, icon: "task" });
+    assert.equal(r.status, 500);
+    assert.ok(logged.some((l) => l.includes("ValidationError")));
+    assert.ok(!logged.join("\n").includes("Doliprane"));
   });
 });

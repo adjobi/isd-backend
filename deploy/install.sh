@@ -66,6 +66,21 @@ if ! grep -q '^IDENTITY_ENCRYPTION_KEY=' .env; then
     echo "IDENTITY_ENCRYPTION_KEY=$(openssl rand -hex 32)"
   } >> .env
 fi
+# Liste d'interdiction des comptes fermés (ajoutée aussi aux installations existantes).
+# Ne JAMAIS la changer : la liste existante deviendrait inopérante.
+if ! grep -q '^BLOCKLIST_SECRET=' .env; then
+  {
+    echo "# Liste d'interdiction des comptes fermés : ne JAMAIS changer."
+    echo "BLOCKLIST_SECRET=$(openssl rand -hex 32)"
+  } >> .env
+fi
+# Clé de la fiche enfant du calendrier (ajoutée aussi aux installations existantes).
+if ! grep -q '^CHILD_DATA_KEY=' .env; then
+  {
+    echo "# Fiche enfant (données de santé de mineurs) : clé distincte, 64 caractères hexadécimaux."
+    echo "CHILD_DATA_KEY=$(openssl rand -hex 32)"
+  } >> .env
+fi
 # Copie chiffrée des sauvegardes hors du serveur (ajoutée aussi aux installations existantes).
 if ! grep -q '^BACKUP_PASSPHRASE=' .env; then
   {

@@ -147,6 +147,16 @@ async function notifyRecipient(io, session, senderRole, preview) {
 
 // Offre telle que vue dans une discussion : le salaire convenu n'apparaît que dans la
 // discussion de l'accord (jamais celui d'un concurrent).
+// Mission terminée : nom réduit à l'initiale, salaire convenu retiré, coordonnées écrites dans
+// les messages (après paiement, le filtre était levé) retirées de l'historique.
+const LOCKED_TEXT = "Message retiré : la mission est terminée, les coordonnées ne sont plus accessibles.";
+function lockedMessage(m) {
+  if (!m || m.type !== "text" || !m.message) return m;
+  if (!containsChatContact(m.message)) return m;
+  const shown = maskForDisplay(m.message);
+  return { ...m, message: shown && !containsChatContact(shown) ? shown : LOCKED_TEXT };
+}
+
 function offerView(offer, session) {
   if (!offer) return null;
   const mine = chat.idOf(offer.acceptedProvider) === chat.idOf(session.providerId);
@@ -177,7 +187,8 @@ router.get("/", auth, async (req, res) => {
     const list = await Promise.all(sessions.map(async (s) => {
       const role = chat.participantRole(s, me);
       const otherId = role === "family" ? s.providerId : s.familyId;
-      const hide = (u) => (s.isPaid ? hidePendingPhoto(u) : maskName(u));
+      const locked = !!s.isPaid && await payment.missionLocked(s.offerId);
+      const hide = (u) => (s.isPaid && !locked ? hidePendingPhoto(u) : maskName(u));
       const [other, offer, last, unread] = await Promise.all([
         User.findById(otherId).select(PUBLIC_USER_FIELDS).lean(),
         Offer.findById(s.offerId).select(OFFER_FIELDS).lean(),
@@ -190,11 +201,12 @@ router.get("/", auth, async (req, res) => {
       ]);
       return {
         ...chat.publicSession(s),
+        locked,
         role,
         other: hide(other),
-        offer: offerView(offer, s),
+        offer: locked ? { ...offerView(offer, s), agreedPrice: null, agreedUnit: null } : offerView(offer, s),
         application: applicationOf(offer, s),
-        lastMessage: last ? chat.publicMessage(last) : null,
+        lastMessage: last ? chat.publicMessage(locked ? lockedMessage(last) : last) : null,
         unread,
       };
     }));
@@ -217,14 +229,16 @@ router.get(["/sessions/:sessionId", "/:offerId"], auth, async (req, res) => {
       User.findById(otherId).select(role === "family" ? `${PUBLIC_USER_FIELDS} pricingType pricingAmount` : PUBLIC_USER_FIELDS).lean(),
       Offer.findById(session.offerId).select(OFFER_FIELDS).lean(),
     ]);
+    const locked = !!session.isPaid && await payment.missionLocked(session.offerId);
+    const view = offerView(offer, session);
     return res.json({
-      session: chat.publicSession(session),
+      session: { ...chat.publicSession(session), locked },
       role,
-      // Avant paiement : prénom et initiale du nom seulement
-      other: session.isPaid ? hidePendingPhoto(other) : maskName(other),
-      offer: offerView(offer, session),
+      // Avant paiement, et après la fin de la mission : prénom et initiale du nom seulement
+      other: session.isPaid && !locked ? hidePendingPhoto(other) : maskName(other),
+      offer: locked && view ? { ...view, agreedPrice: null, agreedUnit: null } : view,
       application: applicationOf(offer, session),
-      messages: messages.map(chat.publicMessage),
+      messages: messages.map((m) => chat.publicMessage(locked ? lockedMessage(m) : m)),
     });
   } catch (err) {
     return serverError(res, err);
@@ -251,13 +265,15 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     // Après paiement de la facture, les coordonnées sont déjà échangées : plus de filtre.
     // Un numéro dicté en plusieurs messages (chiffres ou lettres) est aussi bloqué.
     // Mémoire : seuls les messages qui ressemblent à un morceau de numéro y entrent (chatFragment).
-    const fragment = session.isPaid ? null : chatFragment(text);
-    const previous = session.isPaid ? [] : recentFragments(session, role);
+    // Mission terminée : coordonnées verrouillées, le filtre d'avant paiement s'applique de nouveau.
+    const paid = !!session.isPaid && !(await payment.missionLocked(session.offerId));
+    const fragment = paid ? null : chatFragment(text);
+    const previous = paid ? [] : recentFragments(session, role);
     const across = fragment ? chatPhoneAcross([...previous.map((f) => ({ d: f.d, pure: f.p !== false, intent: !!f.i })), fragment]) : null;
-    const direct = !session.isPaid && containsChatContact(text);
+    const direct = !paid && containsChatContact(text);
     // Reconstitution incertaine (morceaux mêlés de mots, sans « mon numéro ») : message retenu avec
     // le rappel discret, SANS avertissement ni tentative comptée.
-    if (!session.isPaid && !direct && across && !across.strong) {
+    if (!paid && !direct && across && !across.strong) {
       setFragments(session, role, []);
       const held = await ChatMessage.create({
         ...base, senderRole: role, type: "blocked", isBlocked: true, visibleTo: role,
@@ -273,7 +289,7 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
         messages: [held, note].map(chat.publicMessage), session: chat.publicSession(session), moderation: null,
       });
     }
-    if (!session.isPaid && (across || direct)) {
+    if (!paid && (across || direct)) {
       setFragments(session, role, []);
       setChain(session, role, null);
       if (!session.warnings) session.warnings = { family: 0, provider: 0 };
@@ -321,7 +337,7 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     // Après un début de numéro (chaîne ouverte) : chaque élément numérique est masqué « ••• », le
     // message est livré masqué avec l'alerte ; UNE tentative par chaîne, seulement si les chiffres
     // réunis forment un numéro ivoirien (10 chiffres, ou 8 ancien format).
-    const chain = session.isPaid ? null : openChain(session, role);
+    const chain = paid ? null : openChain(session, role);
     if (chain) {
       const masked = maskNumericTokens(text);
       const next = { ...chain, n: chain.n + 1 };
@@ -358,13 +374,13 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     session.lastReadAt[role] = session.lastMessageAt;
     if (fragment) setFragments(session, role, [...previous, { d: fragment.d.slice(-12), p: fragment.pure, i: fragment.intent, at: new Date() }]);
     // Début suspect (« 07 09 », « +225 07 ») : livré tel quel, la chaîne s'ouvre pour la suite.
-    if (!session.isPaid && !chain) {
+    if (!paid && !chain) {
       const start = chainStart(text);
       if (start) setChain(session, role, { at: new Date(), n: 0, digits: start, struck: false });
     }
     // Intention sans coordonnée (« mon numéro… », « appelle-moi ») : rappel discret, une fois, non compté.
     let reminder = null;
-    if (!session.isPaid && !session.contactReminded?.[role] && hasContactIntent(text)) {
+    if (!paid && !session.contactReminded?.[role] && hasContactIntent(text)) {
       reminder = await chat.systemMessage(session, REMINDER, { type: "warning", visibleTo: role, meta: { kind: "contact_reminder" } });
       if (!session.contactReminded) session.contactReminded = { family: false, provider: false };
       session.contactReminded[role] = true;

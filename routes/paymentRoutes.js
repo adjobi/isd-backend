@@ -24,6 +24,7 @@ const sanctions = require("../services/sanctions");
 const OPERATORS = ["wave", "orange", "mtn", "moov"];
 const MAX_DECLARATIONS = 5;
 const CONTACT_FIELDS = "firstName lastName phone email city commune role";
+const MISSION_ENDED = { code: "mission_ended", message: "Mission terminée : les coordonnées ne sont plus accessibles." };
 
 router.param("offerId", (req, res, next, id) => {
   if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: "Identifiant invalide" });
@@ -98,8 +99,12 @@ router.get("/mine", auth, async (req, res) => {
       ]);
       // État de la mission : à confirmer, en cours, fin programmée, terminée
       const mission = contract ? { state: engagement.stateOf(contract), endedAt: contract.endedAt } : null;
-      // Nom complet de l'autre partie seulement une fois la facture ISD réglée
-      return { ...serializeInvoice(inv, role), role, offer, other: inv.status === "paid" ? hidePendingPhoto(other) : maskName(other), mission };
+      const locked = mission?.state === "ended";
+      if (mission) mission.locked = locked;
+      // Nom complet de l'autre partie seulement une fois la facture ISD réglée, et plus après la fin.
+      const shownOther = inv.status === "paid" && !locked ? hidePendingPhoto(other) : maskName(other);
+      const shownOffer = locked && offer ? { ...offer, agreedPrice: undefined } : offer;
+      return { ...serializeInvoice(inv, role), role, offer: shownOffer, other: shownOther, mission };
     }));
     return res.json(list);
   } catch (err) {
@@ -233,6 +238,7 @@ router.get("/:offerId/contacts", auth, async (req, res) => {
     const { invoice, role } = await loadInvoice(req, res);
     if (!invoice) return undefined;
     if (invoice.status !== "paid") return res.status(403).json({ message: "Les coordonnées sont disponibles après le paiement de la facture ISD." });
+    if (await payment.missionLocked(invoice.offerId)) return res.status(403).json(MISSION_ENDED);
     const other = await User.findById(role === "family" ? invoice.provider : invoice.family).select(CONTACT_FIELDS).lean();
     return res.json({ contact: other });
   } catch (err) {
@@ -246,14 +252,28 @@ router.get("/:offerId/contacts", auth, async (req, res) => {
 const NOT_YET = "Le récapitulatif des engagements est disponible après le paiement de la facture ISD.";
 const ROLE_NAME = { family: "La famille", provider: "Le prestataire" };
 
+// Mission terminée : carte de fin seulement (ni noms, adresse, horaires, salaire, engagements,
+// préavis, ni précisions écrites) ; avis et garantie de remplacement restent possibles.
+function lockedContract(c, invoice, now) {
+  const t = c.termination;
+  return {
+    _id: c._id, offerId: c.offerId, state: "ended", locked: true,
+    endedAt: c.endedAt, endReason: c.endReason || null, endedBy: c.endedBy || null,
+    termination: t ? { mode: t.mode, by: t.by, reasonLabel: engagement.REASON_LABELS[t.reason] || "", effectiveAt: t.effectiveAt || c.endedAt } : null,
+    replacementAllowed: engagement.replacementAllowed(invoice, c, now),
+  };
+}
+
 function serializeContract(doc, invoice, now = new Date()) {
   const c = typeof doc?.toObject === "function" ? doc.toObject() : { ...doc };
+  if (engagement.stateOf(c, now) === "ended") return lockedContract(c, invoice, now);
   const t = c.termination ? { ...c.termination, reasonLabel: engagement.REASON_LABELS[c.termination.reason] || "" } : null;
   return {
     ...c,
     state: engagement.stateOf(c, now),
     noticeDays: engagement.noticeDaysOf(c),
     termination: t,
+    locked: false,
     terms: { ...c.terms, guaranteeUntil: invoice.guaranteeUntil, commitments: c.terms?.commitments || engagement.COMMITMENTS },
     replacementAllowed: engagement.replacementAllowed(invoice, c, now),
   };
@@ -425,10 +445,12 @@ router.post("/:offerId/contract/end", auth, async (req, res) => {
       await chat.notify(other, "Proposition de fin de mission", `${who} propose de terminer la mission le ${day}. Répondez dans « Mission ».`, invoice.offerId);
       await tellChat(io, invoice, `${who} propose de terminer la mission d'un commun accord le ${day} (motif : ${label}). L'autre partie peut accepter ou refuser dans « Mission ».`, { kind: "end_proposed" });
     } else if (r.termination.mode === "serious") {
+      payment.emitLocked(io, invoice);
       await Report.create({ offerId: invoice.offerId, contractId: contract._id, by: req.user.id, byRole: role, against: other, reason: r.termination.reason, comment: r.termination.comment });
       await chat.notify(other, "Fin de mission", `${who} a mis fin à la mission immédiatement et a signalé un problème grave à ISD. L'équipe ISD peut vous contacter.`, invoice.offerId);
       await tellChat(io, invoice, `${who} a mis fin à la mission avec effet immédiat pour un problème grave (motif : ${label}). L'équipe ISD a été prévenue et pourra contacter chacun d'entre vous.`, { kind: "ended" }, { close: true });
     } else if (r.endNow) {
+      payment.emitLocked(io, invoice);
       await chat.notify(other, "Fin de mission", `${who} a mis fin à la mission (motif : ${label}).`, invoice.offerId);
       await tellChat(io, invoice, `${who} a mis fin à la mission (motif : ${label}). Aucun préavis n'avait été convenu.`, { kind: "ended" });
     } else {
@@ -463,6 +485,7 @@ router.post("/:offerId/contract/end/respond", auth, async (req, res) => {
     const proposer = r.termination.by === "family" ? invoice.family : invoice.provider;
     const day = chat.formatDay(r.termination.effectiveAt);
     if (accept) {
+      if (new Date(r.endedAt) <= now) payment.emitLocked(io, invoice);
       await chat.notify(proposer, "Fin de mission acceptée", `La mission se termine d'un commun accord le ${day}.`, invoice.offerId);
       await tellChat(io, invoice, `🤝 Fin de mission convenue d'un commun accord : dernier jour le ${day}. Merci à tous les deux pour cette collaboration.`, { kind: "end_agreed" });
     } else {
@@ -537,6 +560,7 @@ router.post("/:offerId/replacement", auth, async (req, res) => {
       contract.endReason = "replacement";
       contract.endedBy = "family";
       await contract.save();
+      payment.emitLocked(req.app.get("io"), invoice);
     }
 
     const io = req.app.get("io");

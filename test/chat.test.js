@@ -782,3 +782,20 @@ describe("Chaîne suspecte : masque à partir du deuxième message", () => {
     for (const t of H) assert.equal(chainStart(t), null, t);
   });
 });
+
+describe("Mission terminée : filtre des coordonnées rétabli dans le chat", () => {
+  afterEach(() => mock.restoreAll());
+  const payment = require("../services/payment");
+  test("payé et mission en cours : pas de filtre ; mission terminée : numéro bloqué", async () => {
+    const session = fakeSession({ status: "paid", isPaid: true });
+    setup(session);
+    mock.method(User, "findByIdAndUpdate", () => q({ contactStrikes: 1 }));
+    const end = mock.method(payment, "loadContractEnd", async () => ({ endedAt: new Date(Date.now() + 86400000) }));
+    let r = await as("post", `${S}/messages`, FAMILY, { text: "Mon numéro : 07 01 02 03 04" });
+    assert.equal(r.status, 201);
+    end.mock.mockImplementation(async () => ({ endedAt: new Date(Date.now() - 1000) }));
+    r = await as("post", `${S}/messages`, FAMILY, { text: "Mon numéro : 07 01 02 03 04" });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.blocked, true);
+  });
+});

@@ -196,4 +196,24 @@ const invoiceRole = (invoice, userId) => {
   return null;
 };
 
-module.exports = { agreementSession, ensureInvoice, refreshInvoice, ensureContract, markPaid, buildTerms, invoiceRole, newReference, formatFCFA };
+// ---------- Fin de mission : verrouillage ----------
+// Une fois la mission terminée (Contract.endedAt passé, quel que soit le mode : commun accord,
+// préavis écoulé, faute grave, remplacement), coordonnées et engagements ne sont plus montrés
+// aux parties. Vérifié à la lecture (aucune tâche planifiée). L'équipe ISD garde l'accès complet.
+const { stateOf } = require("./engagement");
+const mongoose = require("mongoose");
+async function loadContractEnd(offerId) {
+  if (mongoose.connection.readyState !== 1) return null; // tests sans base : aucune fin connue
+  return Contract.findOne({ offerId }).select("endedAt").lean();
+}
+async function missionLocked(offerId, now = new Date()) {
+  const c = await module.exports.loadContractEnd(offerId);
+  return !!c && stateOf(c, now) === "ended";
+}
+// Événement temps réel aux deux parties quand une fin prend effet immédiatement.
+function emitLocked(io, invoice) {
+  if (!io || !invoice) return;
+  for (const id of [invoice.family, invoice.provider]) if (id) io.to(`user:${String(id._id || id)}`).emit("mission:locked", { offerId: String(invoice.offerId) });
+}
+
+module.exports = { loadContractEnd, missionLocked, emitLocked, agreementSession, ensureInvoice, refreshInvoice, ensureContract, markPaid, buildTerms, invoiceRole, newReference, formatFCFA };

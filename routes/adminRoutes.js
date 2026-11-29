@@ -5,6 +5,7 @@ const router = express.Router();
 const auth = require("../middleware/authMiddleware");
 const adminOnly = require("../middleware/admin");
 const Invoice = require("../models/Invoice");
+const Contract = require("../models/Contract");
 const Offer = require("../models/Offer");
 const User = require("../models/User");
 const Setting = require("../models/Setting");
@@ -26,7 +27,7 @@ function hasForeignContact(text) {
 }
 const CONTACT_REFUSED = "Texte refusé : il contient des coordonnées (téléphone, email, lien ou réseau social). Seules celles d'ISD sont permises.";
 const { refreshProviderRating } = require("../services/reviews");
-const { REASON_LABELS } = require("../services/engagement");
+const { REASON_LABELS, stateOf } = require("../services/engagement");
 const chat = require("../services/chat");
 const payment = require("../services/payment");
 const { getPricing, validatePricing, launchActive } = require("../services/pricing");
@@ -639,6 +640,33 @@ router.get("/logs", async (req, res) => {
   try {
     const logs = await AdminLog.find().sort({ createdAt: -1 }).limit(100).populate("admin", "firstName lastName email").lean();
     return res.json({ logs });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+// ================================
+// RÉCAPITULATIF COMPLET D'UNE MISSION (litige) : engagements, fin, coordonnées des deux parties.
+// Accès de l'équipe ISD, même après la fin (verrouillée pour les parties). Chaque lecture est journalisée.
+// ================================
+const PARTY_FIELDS = "firstName lastName phone email city commune role";
+router.get("/contracts/:offerId", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.offerId)) return res.status(404).json({ message: "Mission introuvable" });
+    const invoice = await Invoice.findOne({ offerId: req.params.offerId }).lean();
+    if (!invoice) return res.status(404).json({ message: "Mission introuvable" });
+    const [contract, family, provider] = await Promise.all([
+      Contract.findOne({ offerId: req.params.offerId }).lean(),
+      User.findById(invoice.family).select(PARTY_FIELDS).lean(),
+      User.findById(invoice.provider).select(PARTY_FIELDS).lean(),
+    ]);
+    await audit(req, "contract_viewed", { offerId: String(req.params.offerId) }, invoice._id);
+    const t = contract?.termination;
+    return res.json({
+      invoice: { _id: invoice._id, reference: invoice.reference, amount: invoice.amount, status: invoice.status, paidAt: invoice.paidAt, guaranteeUntil: invoice.guaranteeUntil, guaranteeUsedAt: invoice.guaranteeUsedAt },
+      contract: contract ? { ...contract, state: stateOf(contract), termination: t ? { ...t, reasonLabel: REASON_LABELS[t.reason] || "" } : null } : null,
+      family, provider,
+    });
   } catch (err) {
     return serverError(res, err);
   }

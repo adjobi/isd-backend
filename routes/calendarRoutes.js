@@ -52,6 +52,7 @@ router.get("/today", auth, a.limits.read, async (req, res) => {
     const tasks = [];
     const late = [];
     const absences = [];
+    const salaryDue = [];
     let nextSlot = null;
     await Promise.all(missions.map(async ({ ctx, colorIndex }) => {
       const data = await view.loadWindow(ctx, t.addDays(today, -6), t.addDays(today, 7));
@@ -67,6 +68,7 @@ router.get("/today", auth, a.limits.read, async (req, res) => {
         if (o.date === today) tasks.push(tag(o));
         if (o.late && o.date <= today) late.push(tag(o));
       }
+      for (const d of data.salaryDue) if (d.date >= today) salaryDue.push(tag(d));
       for (const x of data.absences) if (x.from <= today && x.to >= today && x.status !== "cancelled" && x.status !== "declined") absences.push(tag(ser.absence(x)));
     }));
     const byTime = (x, y) => (x.date === y.date ? String(x.start || x.time || "99").localeCompare(String(y.start || y.time || "99")) : x.date < y.date ? -1 : 1);
@@ -74,6 +76,7 @@ router.get("/today", auth, a.limits.read, async (req, res) => {
     return res.json({
       date: today, now, missions: missions.map(({ ctx, colorIndex }) => a.missionInfo(ctx, colorIndex)),
       nextSlot, slots: slots.sort(byTime), tasks: tasks.sort(byTime), late: late.sort(byTime), absences,
+      salaryDue: salaryDue.sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0)),
     });
   } catch (err) {
     return a.serverError(res, err, "aujourd'hui");

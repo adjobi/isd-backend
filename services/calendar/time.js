@@ -62,8 +62,10 @@ const lastDayOfMonth = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate(); // m 
 
 const formatDay = (date) => new Date(utcOf(date)).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
 const formatTime = (at) => local(at).time;
+// « 30 novembre 2026 » (reçus, récapitulatifs).
+const formatLong = (date) => new Date(utcOf(date)).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
 
 module.exports = {
   TZ, DAY_MS, MIN_MS, local, today, isDate, isTime, toMin, fromMin, addDays, daysBetween, isoWeekday, instant, dateOf,
-  eachDay, mondayOf, monthOf, lastDayOfMonth, utcOf, formatDay, formatTime,
+  eachDay, mondayOf, monthOf, lastDayOfMonth, utcOf, formatDay, formatTime, formatLong,
 };

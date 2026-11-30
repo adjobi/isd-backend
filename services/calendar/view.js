@@ -6,6 +6,7 @@ const Absence = require("../../models/Absence");
 const CheckIn = require("../../models/CheckIn");
 const MissionTask = require("../../models/MissionTask");
 const TaskOccurrence = require("../../models/TaskOccurrence");
+const SalaryPayment = require("../../models/SalaryPayment");
 const occ = require("./occurrences");
 const salary = require("./salary");
 
@@ -41,9 +42,14 @@ async function loadWindow(ctx, from, to) {
   const taskOccs = occ.computeTaskOccurrences({ tasks, statuses, from, to, works: occ.workDates(base.slots), now: ctx.now, endedAt: ctx.endedAt });
   const schedule = salary.scheduleOf(base.calendar, ctx.startDate);
   const sessionDates = base.slots.filter(occ.isWorking).map((s) => s.date);
-  const salaryDue = salary.dueDatesBetween(schedule, from, to, sessionDates)
-    .filter((d) => (!ctx.startDate || d > ctx.startDate) && !(ctx.endedAt && d > require("./time").dateOf(ctx.endedAt)))
-    .map((date) => ({ date, frequency: schedule.frequency }));
+  const dates = salary.dueDatesBetween(schedule, from, to, sessionDates)
+    .filter((d) => (!ctx.startDate || d > ctx.startDate) && !(ctx.endedAt && d > require("./time").dateOf(ctx.endedAt)));
+  const payments = dates.length ? await SalaryPayment.find({ contractId: ctx.contractId, dueDate: { $in: dates } }).select("dueDate status").lean() : [];
+  // Statut de chaque échéance : due (à verser), declared, received (réglée : plus « à verser »), disputed.
+  const salaryDue = dates.map((date) => {
+    const st = salary.dueStatus(payments, date);
+    return { date, frequency: schedule.frequency, status: st.status, paymentId: st.paymentId, due: st.status !== "received" };
+  });
   return { ...base, tasks, statuses, taskOccs, salaryDue, schedule };
 }
 

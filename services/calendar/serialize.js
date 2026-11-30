@@ -1,4 +1,6 @@
 // Formes renvoyées à l'app (contrat : api-contract-calendrier). Jamais de champ interne superflu.
+const t = require("./time");
+
 const idOf = (v) => (v ? String(v._id || v) : null);
 const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o?.[k] ?? null]));
 
@@ -46,9 +48,9 @@ function payment(p, ctx) {
     out.receipt = {
       number: p.receiptNumber, issuedAt: p.receivedAt, mention: RECEIPT_MENTION,
       lines: [
-        `Salaire de ${Number(p.amount).toLocaleString("fr-FR")} FCFA versé le ${p.paidOn} (${method}).`,
-        p.periodFrom && p.periodTo ? `Période : du ${p.periodFrom} au ${p.periodTo}.` : `Échéance : ${p.dueDate}.`,
-        `Versé par : ${fam || "la famille"}. Reçu par : ${pro || "le prestataire"}, confirmé le ${new Date(p.receivedAt).toISOString().slice(0, 10)}.`,
+        `Salaire de ${Number(p.amount).toLocaleString("fr-FR")} FCFA versé le ${t.formatLong(p.paidOn)} (${method}).`,
+        p.periodFrom && p.periodTo ? `Période : du ${t.formatLong(p.periodFrom)} au ${t.formatLong(p.periodTo)}.` : `Échéance : ${t.formatLong(p.dueDate)}.`,
+        `Versé par : ${fam || "la famille"}. Reçu par : ${pro || "le prestataire"}, confirmé le ${t.formatLong(t.dateOf(p.receivedAt))}.`,
       ],
     };
   }
@@ -58,4 +60,4 @@ const schoolEntry = (e) => ({ _id: idOf(e), ...pick(e, ["kind", "date", "subject
 const schoolReport = (r) => ({ _id: idOf(r), ...pick(r, ["month", "sessions", "bySubject", "priorities", "createdAt"]) });
 const event = (e) => ({ _id: idOf(e), ...pick(e, ["title", "date", "start", "end", "kind", "note", "createdAt", "updatedAt"]) });
 
-module.exports = { MAX_CORRECTIONS, plan, exception, task, occurrenceStatus, checkIn, log, absence, payment, schoolEntry, schoolReport, event, RECEIPT_MENTION };
+module.exports = { LOG_KEYS, MAX_CORRECTIONS, plan, exception, task, occurrenceStatus, checkIn, log, absence, payment, schoolEntry, schoolReport, event, RECEIPT_MENTION };

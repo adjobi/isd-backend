@@ -33,15 +33,20 @@ async function salaryState(ctx) {
     const { slots } = await view.loadSlots(ctx, ctx.today, t.addDays(ctx.today, 61), { cal });
     sessionDates = slots.filter(occ.isWorking).map((s) => s.date);
   }
-  let due = salary.nextDue(schedule, ctx.today, sessionDates);
+  // Première échéance après le début de la mission (jamais le jour même ni avant).
+  const from = ctx.startDate && ctx.startDate >= ctx.today ? t.addDays(ctx.startDate, 1) : ctx.today;
+  let due = salary.nextDue(schedule, from, sessionDates);
   const endDate = ctx.endedAt ? t.dateOf(ctx.endedAt) : null;
   if (endDate && (!due || due > endDate)) due = endDate < ctx.today ? null : endDate; // solde à la fin de la mission
   let next = null;
   if (due) {
-    const period = salary.periodOf(schedule, due);
+    const period = salary.periodFor(schedule, due, ctx.startDate);
     const checkIns = await CheckIn.find({ contractId: ctx.contractId, date: { $gte: period.periodFrom, $lte: period.periodTo } }).lean();
     const terms = ctx.contract.terms || {};
-    next = { dueDate: due, ...period, estimate: salary.estimate({ unit: terms.unit || "month", agreedPrice: terms.agreedPrice, frequency: schedule.frequency, checkIns }) };
+    next = {
+      dueDate: due, periodFrom: period.periodFrom, periodTo: period.periodTo, partial: period.partial,
+      estimate: salary.estimate({ unit: terms.unit || "month", agreedPrice: terms.agreedPrice, frequency: schedule.frequency, checkIns, period }),
+    };
   }
   return { schedule, next };
 }
@@ -97,7 +102,7 @@ router.post("/:offerId/salary/payments", auth, restricted, a.limits.write, async
     if (dup) return res.status(409).json({ message: "Ce versement est déjà enregistré." });
     const { schedule } = await salaryState(ctx);
     const doc = await SalaryPayment.create({
-      ...p, ...salary.periodOf(schedule, p.dueDate), contractId: ctx.contractId, offerId: ctx.offerId, declaredAt: new Date(), status: "declared",
+      ...p, ...(({ periodFrom, periodTo }) => ({ periodFrom, periodTo }))(salary.periodFor(schedule, p.dueDate, ctx.startDate)), contractId: ctx.contractId, offerId: ctx.offerId, declaredAt: new Date(), status: "declared",
     });
     const plain = doc.toObject ? doc.toObject() : doc;
     await notify(io(req), ctx.providerId, {

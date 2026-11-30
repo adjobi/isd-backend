@@ -302,4 +302,14 @@ describe("Planificateur du calendrier", () => {
     assert.equal(db.all(ChildSheet)[0].expireAt.toISOString(), "2027-01-03T00:00:00.000Z");
     assert.deepEqual(ChildSheet.schema.indexes().find(([k]) => k.expireAt), [{ expireAt: 1 }, { expireAfterSeconds: 0, background: true }]);
   });
+
+  test("mission:locked : clé partagée avec la fin immédiate, ancienne clé respectée", async () => {
+    setup({ contract: { endedAt: new Date("2026-12-02T00:00:00Z") } });
+    db.seed(ReminderLog, { key: `locked:${CONTRACT}` });
+    await run("2026-12-02T07:00:00Z");
+    assert.equal(emitted.filter((e) => e.event === "mission:locked").length, 0, "ancienne clé");
+    setup({ contract: { endedAt: new Date("2026-12-02T00:00:00Z") } });
+    await run("2026-12-02T07:00:00Z");
+    assert.ok(db.all(ReminderLog).some((r) => r.key === `locked:offer:${OFFER}`));
+  });
 });

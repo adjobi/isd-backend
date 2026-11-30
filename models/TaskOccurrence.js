@@ -9,6 +9,8 @@ const taskOccurrenceSchema = new Schema(
     date: { type: String, required: true },
     status: { type: String, enum: ["non_demarree", "en_cours", "terminee"], default: "non_demarree" },
     note: { type: String, default: "" },
+    // « Tâche terminée » déjà envoyée pour cette occurrence (une seule fois, même après un retour arrière).
+    doneNotifiedAt: { type: Date, default: null },
     history: {
       type: [new Schema({
         status: { type: String, required: true },

@@ -210,10 +210,15 @@ async function missionLocked(offerId, now = new Date()) {
   const c = await module.exports.loadContractEnd(offerId);
   return !!c && stateOf(c, now) === "ended";
 }
-// Événement temps réel aux deux parties quand une fin prend effet immédiatement.
+// Événement temps réel aux deux parties quand une fin prend effet immédiatement. La clé
+// « locked:offer:<offre> » (ReminderLog) évite que le planificateur du calendrier le renvoie.
+const lockedKey = (offerId) => `locked:offer:${String(offerId)}`;
 function emitLocked(io, invoice) {
   if (!io || !invoice) return;
   for (const id of [invoice.family, invoice.provider]) if (id) io.to(`user:${String(id._id || id)}`).emit("mission:locked", { offerId: String(invoice.offerId) });
+  if (mongoose.connection.readyState === 1) {
+    require("../models/ReminderLog").create({ key: lockedKey(invoice.offerId) }).catch(() => {}); // déjà présente : rien à faire
+  }
 }
 
-module.exports = { loadContractEnd, missionLocked, emitLocked, agreementSession, ensureInvoice, refreshInvoice, ensureContract, markPaid, buildTerms, invoiceRole, newReference, formatFCFA };
+module.exports = { lockedKey, loadContractEnd, missionLocked, emitLocked, agreementSession, ensureInvoice, refreshInvoice, ensureContract, markPaid, buildTerms, invoiceRole, newReference, formatFCFA };

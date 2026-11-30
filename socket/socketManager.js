@@ -41,6 +41,7 @@ function initSocket(io) {
     // Compte fermé (banni) : pas de temps réel non plus.
     const status = await sanctions.getStatus(decoded.id);
     if (status?.bannedAt) return next(new Error(sanctions.BANNED_MESSAGE));
+    if (status?.deleted) return next(new Error(sanctions.DELETED_MESSAGE)); // compte supprimé
     socket.data.userId = String(decoded.id);
     socket.data.role = decoded.role;
     socket.data.chats = new Map(); // sessionId -> { role, offerId }

@@ -46,6 +46,22 @@ function periodOf(schedule, due) {
   return { periodFrom: monthlyDate(y, m, schedule.dayOfMonth), periodTo: t.addDays(due, -1) };
 }
 
+// Période d'une échéance bornée au début de la mission : le premier salaire ne commence pas avant.
+// fullFrom = début naturel de la période (sert au prorata d'un premier mois partiel).
+function periodFor(schedule, due, startDate = null) {
+  const p = periodOf(schedule, due);
+  const periodFrom = startDate && startDate > p.periodFrom ? startDate : p.periodFrom;
+  return { periodFrom, periodTo: p.periodTo, fullFrom: p.periodFrom, partial: periodFrom !== p.periodFrom };
+}
+
+// Statut d'une échéance selon les versements enregistrés : due, declared, received, disputed.
+function dueStatus(payments, dueDate) {
+  const list = payments.filter((p) => p.dueDate === dueDate);
+  const active = list.find((p) => p.status === "received") || list.find((p) => p.status === "declared");
+  const p = active || list.find((p) => p.status === "disputed") || null;
+  return { status: p ? p.status : "due", paymentId: p ? String(p._id) : null };
+}
+
 // Prochaine échéance à partir d'aujourd'hui (ou null).
 function nextDue(schedule, today, sessionDates = []) {
   const list = dueDatesBetween(schedule, today, t.addDays(today, 62), sessionDates);
@@ -71,7 +87,21 @@ function effectiveTimes(c) {
 }
 
 // Estimation indicative à partir du salaire convenu et des pointages de la période.
-function estimate({ unit, agreedPrice, frequency, checkIns = [] }) {
+// period (periodFor) : premier mois / première semaine partiels → salaire au prorata des jours.
+const PARTIAL_LABEL = "Estimation au prorata (première période partielle), à vérifier ensemble";
+function estimate({ unit, agreedPrice, frequency, checkIns = [], period = null }) {
+  const base = baseEstimate({ unit, agreedPrice, frequency, checkIns });
+  if (!period?.partial) return { ...base, partial: false };
+  const out = { ...base, partial: true, label: PARTIAL_LABEL };
+  if (unit === "month" && base.amount !== null) {
+    const days = t.daysBetween(period.periodFrom, period.periodTo) + 1;
+    const full = t.daysBetween(period.fullFrom, period.periodTo) + 1;
+    out.amount = Math.round((base.amount * days) / full);
+    out.quantity = Math.round((days / full) * 100) / 100;
+  }
+  return out;
+}
+function baseEstimate({ unit, agreedPrice, frequency, checkIns = [] }) {
   const price = Number(agreedPrice) || 0;
   const done = checkIns.filter((c) => c.arrivedAt).map((c) => ({ ...c, ...effectiveTimes(c) }));
   let amount = null;
@@ -98,4 +128,4 @@ function estimate({ unit, agreedPrice, frequency, checkIns = [] }) {
   return { amount, basis, quantity, label: ESTIMATE_LABEL };
 }
 
-module.exports = { CORRECTION_BOUND_MS, effectiveTimes, ESTIMATE_LABEL, NOTICE, defaultSchedule, scheduleOf, dueDatesBetween, periodOf, nextDue, estimate };
+module.exports = { CORRECTION_BOUND_MS, effectiveTimes, periodFor, dueStatus, PARTIAL_LABEL, ESTIMATE_LABEL, NOTICE, defaultSchedule, scheduleOf, dueDatesBetween, periodOf, nextDue, estimate };

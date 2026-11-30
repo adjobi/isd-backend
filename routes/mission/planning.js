@@ -134,7 +134,7 @@ router.post("/:offerId/exceptions", auth, restricted, a.limits.write, async (req
     const { slots, exceptions } = await view.loadSlots(ctx, e.date, e.date);
     if (e.kind !== "extra") {
       const slot = occ.findSlot(slots, e.date, e.start);
-      if (!slot || !occ.isWorking(slot)) return res.status(409).json({ message: "Aucun créneau prévu à cette date et cette heure." });
+      if (!slot || !occ.isWorking(slot)) return a.bad(res, { start: "Aucun créneau prévu à cette date et cette heure." });
       if (exceptions.some((x) => x.status === "proposed" && x.date === e.date && x.start === e.start)) {
         return res.status(409).json({ message: "Une modification de ce créneau est déjà en cours." });
       }

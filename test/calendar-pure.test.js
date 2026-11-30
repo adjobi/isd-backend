@@ -130,7 +130,7 @@ describe("Rappel du salaire (aide-mémoire, sans lien avec les frais ISD)", () =
   test("estimation selon l'unité convenue", () => {
     const ci = (date, from, to) => ({ date, slotEnd: "17:00", arrivedAt: new Date(`${date}T${from}:00Z`), serverArrivedAt: new Date(`${date}T${from}:00Z`), leftAt: to ? new Date(`${date}T${to}:00Z`) : null, serverLeftAt: to ? new Date(`${date}T${to}:00Z`) : null });
     const checkIns = [ci("2026-12-01", "07:00", "17:30"), ci("2026-12-02", "07:00", "17:00"), ci("2026-12-02", "18:00", null)];
-    assert.deepEqual(salary.estimate({ unit: "month", agreedPrice: 60000, frequency: "monthly" }), { amount: 60000, basis: "month", quantity: 1, label: "Estimation, à vérifier ensemble" });
+    assert.deepEqual(salary.estimate({ unit: "month", agreedPrice: 60000, frequency: "monthly" }), { amount: 60000, basis: "month", quantity: 1, label: "Estimation, à vérifier ensemble", partial: false });
     assert.equal(salary.estimate({ unit: "month", agreedPrice: 52000, frequency: "weekly" }).amount, 12000);
     assert.deepEqual(salary.estimate({ unit: "hour", agreedPrice: 1000, frequency: "monthly", checkIns }).quantity, 20.5);
     assert.equal(salary.estimate({ unit: "hour", agreedPrice: 1000, frequency: "monthly", checkIns }).amount, 20500);
@@ -150,6 +150,28 @@ describe("Pointage : heures corrigées retenues seulement à ± 3 h des heures s
     assert.equal(e3.leftAt, null, "départ jamais pointé, correction hors limites : non compté");
     const est = salary.estimate({ unit: "hour", agreedPrice: 1000, frequency: "monthly", checkIns: [{ ...base, arrivedAt: new Date("2026-12-02T01:00:00Z"), leftAt: new Date("2026-12-02T17:00:00Z") }] });
     assert.equal(est.quantity, 10, "arrivée corrigée à 1:00 ignorée");
+  });
+});
+
+describe("Salaire : première période et statut des échéances", () => {
+  test("première période bornée au début de la mission, estimation au prorata", () => {
+    const m = { frequency: "monthly", dayOfMonth: 2 };
+    const p = salary.periodFor(m, "2026-12-02", "2026-11-17");
+    assert.deepEqual(p, { periodFrom: "2026-11-17", periodTo: "2026-12-01", fullFrom: "2026-11-02", partial: true });
+    const e = salary.estimate({ unit: "month", agreedPrice: 60000, frequency: "monthly", period: p });
+    assert.deepEqual(e, { amount: 30000, basis: "month", quantity: 0.5, label: "Estimation au prorata (première période partielle), à vérifier ensemble", partial: true });
+    assert.equal(salary.periodFor(m, "2027-01-02", "2026-11-17").partial, false);
+    const h = salary.estimate({ unit: "hour", agreedPrice: 1000, frequency: "monthly", checkIns: [], period: p });
+    assert.equal(h.partial, true, "horaire : basé sur les pointages, marqué partiel");
+  });
+  test("statut d'une échéance", () => {
+    const pays = [{ _id: "p1", dueDate: "2026-12-02", status: "disputed" }, { _id: "p2", dueDate: "2026-12-02", status: "received" }, { _id: "p3", dueDate: "2027-01-02", status: "disputed" }];
+    assert.deepEqual(salary.dueStatus(pays, "2026-12-02"), { status: "received", paymentId: "p2" });
+    assert.deepEqual(salary.dueStatus(pays, "2027-01-02"), { status: "disputed", paymentId: "p3" });
+    assert.deepEqual(salary.dueStatus(pays, "2027-02-02"), { status: "due", paymentId: null });
+  });
+  test("dates du reçu en français", () => {
+    assert.equal(t.formatLong("2026-11-30"), "30 novembre 2026");
   });
 });
 

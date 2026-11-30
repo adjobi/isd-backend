@@ -256,7 +256,9 @@ async function tick(io, now = new Date(), { force = false } = {}) {
       const state = stateOf(contract, now);
       if (state === "ended") {
         // Fin de préavis atteinte sans action : les parties quittent le calendrier en temps réel.
-        if (await once(`locked:${contract._id}`)) {
+        // Déjà annoncée (fin immédiate, routes/paymentRoutes.js, ou ancienne clé) : pas de second envoi.
+        const legacy = await ReminderLog.findOne({ key: `locked:${contract._id}` }).select("_id").lean();
+        if (!legacy && await once(require("../payment").lockedKey(contract.offerId))) {
           for (const id of [contract.family, contract.provider]) io?.to(`user:${String(id)}`).emit("mission:locked", { offerId: String(contract.offerId) });
           stats.locked += 1;
         }

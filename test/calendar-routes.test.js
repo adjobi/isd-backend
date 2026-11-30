@@ -356,7 +356,8 @@ describe("Pointage sans GPS", () => {
     assert.equal((await as(PROVIDER, "post", `${base}/checkins`, { action: "arrive" })).body.message, "Trop tôt : vous pourrez pointer 2 h avant le début du créneau.");
     assert.equal((await as(PROVIDER, "post", `${base}/checkins`, { action: "leave" })).body.message, "Pointez d'abord votre arrivée.");
     at("2026-12-05T08:00:00Z"); // samedi
-    assert.equal((await as(PROVIDER, "post", `${base}/checkins`, { action: "arrive" })).body.message, "Aucun créneau prévu aujourd'hui.");
+    const none = await as(PROVIDER, "post", `${base}/checkins`, { action: "arrive" });
+    assert.deepEqual([none.status, none.body.message], [400, "Aucun créneau prévu aujourd'hui."]);
     db.seed(Absence, { contractId: CONTRACT, offerId: OFFER, kind: "absence", by: "provider", from: "2026-12-07", to: "2026-12-07", reason: "maladie", status: "declared" });
     at("2026-12-07T07:00:00Z");
     assert.equal((await as(PROVIDER, "post", `${base}/checkins`, { action: "arrive" })).body.message, "Vous avez déclaré une absence ce jour-là.");
@@ -532,7 +533,8 @@ describe("Rappel du salaire (ISD n'intervient pas)", () => {
     assert.match(g.body.notice, /ISD n'intervient pas/);
     assert.deepEqual(g.body.schedule, { frequency: "monthly", dayOfMonth: 2, weekday: null, isDefault: true });
     assert.equal(g.body.next.dueDate, TODAY);
-    assert.deepEqual(g.body.next.estimate, { amount: 60000, basis: "month", quantity: 1, label: "Estimation, à vérifier ensemble" });
+    assert.deepEqual(g.body.next.estimate, { amount: 60000, basis: "month", quantity: 1, label: "Estimation, à vérifier ensemble", partial: false });
+    assert.equal(g.body.next.partial, false);
     assert.equal((await as(PROVIDER, "put", `${base}/salary/schedule`, { frequency: "monthly", dayOfMonth: 5 })).status, 403);
     const s = await as(FAMILY, "put", `${base}/salary/schedule`, { frequency: "monthly", dayOfMonth: 5 });
     assert.deepEqual(s.body.schedule, { frequency: "monthly", dayOfMonth: 5, weekday: null, isDefault: false });
@@ -549,6 +551,13 @@ describe("Rappel du salaire (ISD n'intervient pas)", () => {
     assert.equal(c.body.payment.status, "received");
     assert.match(c.body.payment.receipt.number, /^REC-2026-12-[0-9A-F]{6}$/);
     assert.equal(c.body.payment.receipt.mention, "Reçu entre les parties, ce n'est pas une facture ISD.");
+    assert.deepEqual(c.body.payment.receipt.lines.slice(0, 2), ["Salaire de 60\u202f000 FCFA versé le 2 décembre 2026 (Mobile Money).", "Période : du 5 novembre 2026 au 4 décembre 2026."]);
+    assert.match(c.body.payment.receipt.lines[2], /confirmé le 2 décembre 2026\.$/);
+    assert.ok(!/\d{4}-\d{2}-\d{2}/.test(c.body.payment.receipt.lines.join(" ")), "aucune date ISO");
+    const week = await as(FAMILY, "get", "/api/calendar?from=2026-12-01&to=2026-12-07");
+    assert.deepEqual(week.body.missions[0].salaryDue, [{ date: "2026-12-05", frequency: "monthly", status: "received", paymentId: p.body.payment._id, due: false }]);
+    const today = await as(FAMILY, "get", "/api/calendar/today");
+    assert.deepEqual(today.body.salaryDue.map((d) => [d.date, d.status, d.due, d.offerId]), [["2026-12-05", "received", false, OFFER]]);
     assert.equal(notes(FAMILY).at(-1).title, "Salaire reçu");
     assert.equal((await as(PROVIDER, "post", `${base}/salary/payments/${p.body.payment._id}/dispute`)).status, 409);
     assert.equal(db.all(Invoice)[0].amount, 12000, "facture ISD intacte");
@@ -611,7 +620,7 @@ describe("« Ma semaine » : toutes les missions, Aujourd'hui, événements priv
     assert.deepEqual([r.body.from, r.body.to], ["2026-11-30", "2026-12-06"]);
     assert.deepEqual(r.body.missions.map((m) => [m.mission.offerId, m.mission.colorIndex, m.occurrences.length]), [[OFFER, 0, 5], [OFFER2, 1, 2]]);
     assert.equal(r.body.missions[0].tasks.length, 1);
-    assert.deepEqual(r.body.missions[0].salaryDue, [{ date: TODAY, frequency: "monthly" }]);
+    assert.deepEqual(r.body.missions[0].salaryDue, [{ date: TODAY, frequency: "monthly", status: "due", paymentId: null, due: true }]);
     assert.ok(Array.isArray(r.body.school));
     const p = await as(PROVIDER, "get", "/api/calendar");
     assert.deepEqual(p.body.missions.map((m) => m.mission.offerId), [OFFER], "le prestataire ne voit que ses missions");
@@ -783,5 +792,86 @@ describe("Garde-fous en base et journaux", () => {
     assert.equal(r.status, 500);
     assert.ok(logged.some((l) => l.includes("ValidationError")));
     assert.ok(!logged.join("\n").includes("Doliprane"));
+  });
+
+});
+
+describe("Points de l'essai de bout en bout", () => {
+  test("salaire : première période depuis le début de la mission, estimation au prorata, statut des échéances", async () => {
+    setup();
+    await Contract.updateOne({ _id: CONTRACT }, { $set: { "terms.startDate": new Date("2026-11-17T00:00:00Z") } });
+    await MissionCalendar.updateOne({ contractId: CONTRACT }, { $set: { salary: { frequency: "monthly", dayOfMonth: 2, setAt: new Date() } } });
+    const g = await as(FAMILY, "get", `${base}/salary`);
+    assert.deepEqual([g.body.next.dueDate, g.body.next.periodFrom, g.body.next.periodTo, g.body.next.partial], [TODAY, "2026-11-17", "2026-12-01", true]);
+    assert.equal(g.body.next.estimate.amount, 30000);
+    assert.match(g.body.next.estimate.label, /prorata/);
+    const p = await as(FAMILY, "post", `${base}/salary/payments`, { dueDate: TODAY, amount: 30000, method: "cash" });
+    assert.equal(p.body.payment.periodFrom, "2026-11-17");
+    let w = await as(PROVIDER, "get", `${base}/calendar?from=${TODAY}&to=${TODAY}`);
+    assert.deepEqual(w.body.salaryDue.map((d) => [d.status, d.due]), [["declared", true]]);
+    await as(PROVIDER, "post", `${base}/salary/payments/${p.body.payment._id}/dispute`);
+    w = await as(PROVIDER, "get", `${base}/calendar?from=${TODAY}&to=${TODAY}`);
+    assert.deepEqual(w.body.salaryDue.map((d) => [d.status, d.due]), [["disputed", true]]);
+  });
+
+  test("« Tâche terminée » une seule fois par occurrence", async () => {
+    setup();
+    const tk = await as(FAMILY, "post", `${base}/tasks`, { title: "Bain", date: TODAY, icon: "bath" });
+    const url = `${base}/tasks/${tk.body.task._id}/occurrences/${TODAY}`;
+    for (const status of ["terminee", "en_cours", "terminee", "en_cours", "terminee"]) await as(PROVIDER, "put", url, { status });
+    assert.equal(notes(FAMILY).filter((n) => n.title === "Tâche terminée").length, 1);
+    assert.equal(db.all(TaskOccurrence)[0].history.length, 5, "historique complet");
+  });
+
+  test("GET /tasks?includeStopped=1 : tâches supprimées comprises", async () => {
+    setup();
+    const tk = await as(FAMILY, "post", `${base}/tasks`, { title: "Bain", date: "2026-12-03", icon: "bath" });
+    await as(FAMILY, "delete", `${base}/tasks/${tk.body.task._id}`);
+    assert.equal((await as(FAMILY, "get", `${base}/tasks`)).body.tasks.length, 0);
+    const all = await as(FAMILY, "get", `${base}/tasks?includeStopped=1`);
+    assert.equal(all.body.tasks.length, 1);
+    assert.equal(all.body.tasks[0].stoppedFrom, TODAY);
+  });
+
+  test("PUT /logs/:date fusionne : les rubriques absentes gardent leur valeur", async () => {
+    setup({ now: new Date("2026-12-02T17:30:00Z") });
+    await as(PROVIDER, "put", `${base}/logs/${TODAY}`, { meals: "bien", mood: "joyeux", note: "Belle journée" });
+    const r = await as(PROVIDER, "put", `${base}/logs/${TODAY}`, { napMinutes: 60 });
+    assert.equal(r.status, 200);
+    assert.deepEqual([r.body.log.meals, r.body.log.mood, r.body.log.note, r.body.log.napMinutes], ["bien", "joyeux", "Belle journée", 60]);
+    const cleared = await as(PROVIDER, "put", `${base}/logs/${TODAY}`, { note: "" });
+    assert.equal(cleared.body.log.note, "", "une rubrique envoyée vide est effacée");
+    assert.equal(cleared.body.log.meals, "bien");
+  });
+
+  test("400 pour « Aucun créneau prévu à cette date… » et « Résumé possible pour aujourd'hui ou hier »", async () => {
+    setup();
+    const e = await as(FAMILY, "post", `${base}/exceptions`, { kind: "cancel", date: "2026-12-05", start: "07:00" });
+    assert.deepEqual([e.status, e.body.errors.start], [400, "Aucun créneau prévu à cette date et cette heure."]);
+    const c = await as(PROVIDER, "post", `${base}/checkins`, { action: "arrive", slot: "09:00" });
+    assert.deepEqual([c.status, c.body.errors.slot], [400, "Aucun créneau prévu à cette date et cette heure."]);
+    const l = await as(PROVIDER, "put", `${base}/logs/2026-11-20`, { note: "x" });
+    assert.deepEqual([l.status, l.body.errors.date], [400, "Résumé possible pour aujourd'hui ou hier."]);
+  });
+
+  test("fin immédiate : mission:locked marqué, le planificateur ne le renvoie pas", async () => {
+    setup();
+    const ReminderLog = M("ReminderLog");
+    db.install(ReminderLog);
+    const payment = require("../services/payment");
+    const desc = Object.getOwnPropertyDescriptor(mongoose.connection, "readyState");
+    Object.defineProperty(mongoose.connection, "readyState", { get: () => 1, configurable: true });
+    try {
+      payment.emitLocked(io, { offerId: OFFER, family: FAMILY, provider: PROVIDER });
+      await new Promise((r) => setImmediate(r));
+    } finally {
+      if (desc) Object.defineProperty(mongoose.connection, "readyState", desc); else delete mongoose.connection.readyState;
+    }
+    assert.deepEqual(db.all(ReminderLog).map((x) => x.key), [`locked:offer:${OFFER}`]);
+    assert.equal(events("mission:locked").length, 2);
+    await Contract.updateOne({ _id: CONTRACT }, { $set: { endedAt: new Date(NOW.getTime() - 60000) } });
+    db.install(M("SchedulerLock"));
+    await require("../services/calendar/scheduler").tick(io, NOW, { force: true });
+    assert.equal(events("mission:locked").length, 2, "pas de second envoi");
   });
 });

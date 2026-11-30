@@ -28,7 +28,10 @@ router.get("/:offerId/tasks", auth, a.limits.read, async (req, res) => {
   try {
     const ctx = await a.loadMission(req, res);
     if (!ctx) return undefined;
-    const tasks = await MissionTask.find({ contractId: ctx.contractId, stoppedFrom: null }).sort({ createdAt: -1 }).limit(200).lean();
+    // ?includeStopped=1 : y compris les tâches supprimées (arrêtées), pour l'historique.
+    const filter = { contractId: ctx.contractId };
+    if (!["1", "true"].includes(String(req.query.includeStopped || ""))) filter.stoppedFrom = null;
+    const tasks = await MissionTask.find(filter).sort({ createdAt: -1 }).limit(200).lean();
     return res.json({ tasks: tasks.map(ser.task) });
   } catch (err) {
     return a.serverError(res, err, "tâches");
@@ -156,7 +159,10 @@ router.put("/:offerId/tasks/:taskId/occurrences/:date", auth, restricted, a.limi
     const update = { $set: set };
     if (changed) update.$push = { history: { $each: [{ status: r.value.status, by: "provider", at: new Date() }], $slice: -50 } };
     const saved = await TaskOccurrence.findOneAndUpdate({ taskId: task._id, date }, update, { upsert: true, new: true, setDefaultsOnInsert: true }).lean();
-    if (changed && r.value.status === "terminee") {
+    // Une seule alerte par occurrence : terminée → en cours → terminée ne prévient pas deux fois.
+    const firstDone = changed && r.value.status === "terminee"
+      && !!(await TaskOccurrence.findOneAndUpdate({ _id: saved._id, doneNotifiedAt: null }, { $set: { doneNotifiedAt: new Date() } }, { new: true }).lean());
+    if (firstDone) {
       await notify(io(req), ctx.familyId, {
         title: "Tâche terminée", category: "tasks", offerId: ctx.offerId, ref: task._id,
         message: `${a.nameOf(ctx)} a terminé une tâche (${t.formatDay(date)}).`,

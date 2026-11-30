@@ -74,9 +74,11 @@ const CACHE_MAX = 10000;
 const cache = new Map();
 
 // Lecture en base ; sans connexion (tests unitaires sans base), aucune sanction connue.
+// Compte introuvable (supprimé) : { deleted: true }, mis en cache comme le reste (30 s).
 async function loadStatus(userId) {
   if (mongoose.connection.readyState !== 1) return null;
-  return User.findById(userId).select("bannedAt banPending restrictedUntil").lean();
+  const u = await User.findById(userId).select("bannedAt banPending restrictedUntil").lean();
+  return u || { deleted: true };
 }
 
 async function getStatus(userId) {
@@ -95,6 +97,7 @@ async function getStatus(userId) {
   cache.set(id, { value: value || null, at: Date.now() });
   return value || null;
 }
+const DELETED_MESSAGE = "Ce compte n'existe plus : reconnectez-vous.";
 const invalidate = (userId) => cache.delete(String(userId || ""));
 const clearCache = () => cache.clear();
 
@@ -231,5 +234,5 @@ module.exports = {
   moderate,
   ALERT, ALERT_REFUSED, ALERT_CHAIN, BANNED_MESSAGE, SOURCE_LABELS, ATTEMPTS_PER_SANCTION, RESTRICT_MS, BAN_LEVEL, STRIKE_ALERT, LOG_MAX,
   recordAttempt, moderationPayload, restrictionOf, publicSanction, sanctionFor, warningFor, safeExcerpt, formatDate,
-  loadStatus, getStatus, invalidate, clearCache,
+  loadStatus, getStatus, invalidate, clearCache, DELETED_MESSAGE,
 };

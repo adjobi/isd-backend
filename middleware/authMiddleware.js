@@ -28,6 +28,10 @@ module.exports = async (req, res, next) => {
   if (status?.bannedAt) {
     return res.status(401).json({ code: "banned", message: sanctions.BANNED_MESSAGE });
   }
+  // Compte supprimé : son ancien jeton ne vaut plus rien (même cache de 30 s, aucune activité comptée).
+  if (status?.deleted) {
+    return res.status(401).json({ code: "account_deleted", message: sanctions.DELETED_MESSAGE });
+  }
   req.user = decoded;
   req.sanction = status || null;
   touchUser(decoded); // activité du jour (rétention), une écriture par compte et par jour

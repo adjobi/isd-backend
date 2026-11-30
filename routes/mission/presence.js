@@ -34,13 +34,14 @@ router.post("/:offerId/checkins", auth, restricted, a.limits.checkin, async (req
     if (!working.length) {
       const absent = slots.some((s) => s.status === "absent" || s.status === "leave");
       const toConfirm = slots.some((s) => s.status === "to_confirm");
-      return res.status(409).json({ message: absent ? "Vous avez déclaré une absence ce jour-là." : toConfirm ? "Le planning n'est pas encore confirmé : pointage impossible." : "Aucun créneau prévu aujourd'hui." });
+      if (!absent && !toConfirm) return a.bad(res, { date: "Aucun créneau prévu aujourd'hui." }); // rien de prévu : erreur de saisie
+      return res.status(409).json({ message: absent ? "Vous avez déclaré une absence ce jour-là." : "Le planning n'est pas encore confirmé : pointage impossible." });
     }
     const nowMin = t.local(ctx.now).minutes;
     let slot;
     if (wanted) {
       slot = working.find((s) => s.start === wanted);
-      if (!slot) return res.status(409).json({ message: "Aucun créneau prévu à cette date et cette heure." });
+      if (!slot) return a.bad(res, { slot: "Aucun créneau prévu à cette date et cette heure." });
     }
     if (action === "arrive") {
       if (!slot) {
@@ -160,12 +161,14 @@ router.put("/:offerId/logs/:date", auth, restricted, a.limits.write, async (req,
     if (!ctx) return undefined;
     if (ctx.role !== "provider") return a.forbid(res, a.PROVIDER_ONLY);
     if (date > ctx.today || date < t.addDays(ctx.today, -1) || (ctx.startDate && date < ctx.startDate)) {
-      return res.status(409).json({ message: "Résumé possible pour aujourd'hui ou hier." });
+      return a.bad(res, { date: "Résumé possible pour aujourd'hui ou hier." });
     }
     if (a.afterEnd(ctx, date)) return res.status(409).json({ message: a.AFTER_END });
-    const r = v.readLog(req.body, ctx.serviceType);
-    if (r.errors) return a.bad(res, r.errors);
+    // Fusion : les rubriques absentes du corps gardent leur valeur déjà enregistrée.
     const existing = await DailyLog.findOne({ contractId: ctx.contractId, date }).lean();
+    const kept = existing ? Object.fromEntries(ser.LOG_KEYS[ctx.serviceType].filter((k) => existing[k] !== undefined).map((k) => [k, existing[k]])) : {};
+    const r = v.readLog({ ...kept, ...(req.body && typeof req.body === "object" ? req.body : {}) }, ctx.serviceType);
+    if (r.errors) return a.bad(res, r.errors);
     let saved;
     let created = false;
     if (existing) {

@@ -68,6 +68,8 @@ describe("Planificateur du calendrier", () => {
     assert.equal(morning.length, 2, "un par partie");
     assert.equal(morning[0].message, "Aujourd'hui : 1 créneau (07 h 00–17 h 00), 1 tâche.");
     assert.equal(morning[0].metadata.category, "morning");
+    const forProvider = morning.find((n) => String(n.userId) === String(PROVIDER));
+    assert.equal(forProvider.message, "Aujourd'hui : 1 créneau (Famille Marie 07 h 00–17 h 00), 1 tâche.", "le prestataire sait pour quelle famille");
   });
 
   test("rappel de tâche 15 min avant puis « en retard » ; heures calmes et catégorie coupée respectées", async () => {
@@ -82,7 +84,7 @@ describe("Planificateur du calendrier", () => {
     await run("2026-12-02T15:46:00Z");
     const reminders = db.all(Notification).filter((n) => n.title === "Rappel de tâche");
     assert.equal(reminders.length, 1);
-    assert.equal(reminders[0].message, "Une tâche est prévue à 16 h 00.", "neutre : jamais le titre");
+    assert.equal(reminders[0].message, "Famille Marie : une tâche est prévue à 16 h 00.", "neutre : jamais le titre");
     await run("2026-12-02T16:16:00Z");
     assert.ok(titles(PROVIDER).includes("Tâche en retard"));
     await run("2026-12-02T21:30:00Z");
@@ -311,5 +313,17 @@ describe("Planificateur du calendrier", () => {
     setup({ contract: { endedAt: new Date("2026-12-02T00:00:00Z") } });
     await run("2026-12-02T07:00:00Z");
     assert.ok(db.all(ReminderLog).some((r) => r.key === `locked:offer:${OFFER}`));
+  });
+});
+
+describe("Libellé de la famille côté prestataire", () => {
+  const { familyLabel, nameOf } = require("../services/calendar/access");
+  test("« Famille Kouassi » d'après le nom de famille, sinon le prénom", () => {
+    assert.equal(familyLabel({ firstName: "Émile", lastName: "KOUASSI" }), "Famille Kouassi");
+    assert.equal(familyLabel({ firstName: "Awa", lastName: "n'guessan-abo" }), "Famille N'Guessan-Abo");
+    assert.equal(familyLabel({ firstName: "Marie", lastName: "" }), "Famille Marie");
+    assert.equal(familyLabel({}), "La famille");
+    assert.equal(nameOf({ role: "family", contract: { terms: { family: { firstName: "Émile", lastName: "KOUASSI" } } } }), "La famille Kouassi");
+    assert.equal(nameOf({ role: "provider", contract: { terms: { provider: { firstName: "Awa" } } } }), "Awa");
   });
 });

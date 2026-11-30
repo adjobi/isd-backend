@@ -87,6 +87,7 @@ function missionInfo(ctx, colorIndex = 0) {
     endedAt: ctx.endedAt, startDate: ctx.startDate, colorIndex,
     title: desc.length > 60 ? `${desc.slice(0, 59)}…` : desc,
     other: { firstName: other?.firstName || "", lastName: other?.lastName || "" },
+    ...(ctx.role === "provider" ? { familyLabel: familyLabel(terms.family) } : {}),
     agreedPrice: terms.agreedPrice || 0, unit: terms.unit || "month", subjects: terms.subjects || [],
   };
 }
@@ -110,11 +111,25 @@ async function activeMissions(userId, now = new Date()) {
   return out;
 }
 
-// Prénom d'une partie pour les messages (« Awa a pointé son arrivée »).
+// Nom propre lisible : « KOUASSI » → « Kouassi », « N'GUESSAN-ABO » → « N'Guessan-Abo ».
+const properName = (s) => String(s || "").trim().toLowerCase().replace(/(^|[\s'’-])(\p{L})/gu, (m, sep, c) => sep + c.toUpperCase());
+
+// Libellé d'une famille pour le prestataire : « Famille Kouassi » (nom de famille), sinon le prénom.
+function familyLabel(p) {
+  const last = properName(p?.lastName);
+  if (last && last.toLowerCase() !== "famille") return `Famille ${last}`;
+  const first = properName(p?.firstName);
+  return first ? `Famille ${first}` : "La famille";
+}
+
+// Sujet des messages : « La famille Kouassi propose un planning », « Awa a pointé son arrivée ».
 function nameOf(ctx, role = ctx.role) {
   const terms = ctx.contract.terms || {};
-  const p = role === "family" ? terms.family : terms.provider;
-  return p?.firstName || (role === "family" ? "La famille" : "Le prestataire");
+  if (role === "family") {
+    const label = familyLabel(terms.family);
+    return label === "La famille" ? label : `La f${label.slice(1)}`;
+  }
+  return terms.provider?.firstName || "Le prestataire";
 }
 
 // Couleur stable d'une mission pour un utilisateur (ordre de création de ses missions).
@@ -135,5 +150,5 @@ function serverError(res, err, where) {
 
 module.exports = {
   NOT_READY, ENDED, FAMILY_ONLY, PROVIDER_ONLY, AFTER_END, RATE_MESSAGE, limits, resetLimits, params, validId, idOf, roleOn,
-  loadMission, partiesMatch, contextOf, afterEnd, missionInfo, nameOf, colorOf, activeMissions, forbid, bad, serverError,
+  loadMission, partiesMatch, contextOf, afterEnd, missionInfo, nameOf, familyLabel, colorOf, activeMissions, forbid, bad, serverError,
 };

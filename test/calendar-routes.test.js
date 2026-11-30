@@ -250,7 +250,7 @@ describe("Tâches", () => {
     const id = r.body.task._id;
     assert.deepEqual(r.body.task.history.map((h) => [h.by, h.action]), [["family", "created"]]);
     assert.equal(notes(PROVIDER)[0].title, "Nouvelle tâche");
-    assert.equal(notes(PROVIDER)[0].message, "Marie a ajouté une tâche pour mercredi 2 décembre.", "neutre : jamais le titre");
+    assert.equal(notes(PROVIDER)[0].message, "La famille Yao a ajouté une tâche pour mercredi 2 décembre.", "neutre : jamais le titre");
     assert.equal((await as(FAMILY, "put", `${base}/tasks/${id}/occurrences/${TODAY}`, { status: "terminee" })).status, 403);
     let s = await as(PROVIDER, "put", `${base}/tasks/${id}/occurrences/${TODAY}`, { status: "en_cours" });
     assert.equal(s.status, 200);

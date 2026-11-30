@@ -19,7 +19,7 @@ const SchoolEntry = require("../../models/SchoolEntry");
 const SchoolReport = require("../../models/SchoolReport");
 const MissionCalendar = require("../../models/MissionCalendar");
 const { stateOf } = require("../engagement");
-const { contextOf, nameOf, partiesMatch } = require("./access");
+const { contextOf, nameOf, familyLabel, partiesMatch } = require("./access");
 const t = require("./time");
 const occ = require("./occurrences");
 const view = require("./view");
@@ -109,11 +109,14 @@ async function missionJobs(io, ctx, now, stats, morning) {
   const slotsToday = planConfirmed ? data.slots.filter((s) => s.date === today && s.status === "planned") : [];
   const tasksToday = data.taskOccs.filter((o) => o.date === today);
   const who = nameOf(ctx, "provider");
+  const fam = familyLabel(ctx.contract.terms?.family);
 
   // Récapitulatif du matin (regroupé par utilisateur, envoyé après la boucle).
   for (const [userId] of [[ctx.familyId], [ctx.providerId]]) {
     const m = morning.get(userId) || { slots: [], tasks: 0 };
-    m.slots.push(...slotsToday.map((s) => `${hm(s.start)}–${hm(s.end)}`));
+    // Côté prestataire, chaque créneau dit pour quelle famille (« Famille Kouassi 7h00–17h00 »).
+    const forWho = userId === ctx.providerId ? `${familyLabel(ctx.contract.terms?.family)} ` : "";
+    m.slots.push(...slotsToday.map((s) => `${forWho}${hm(s.start)}–${hm(s.end)}`));
     m.tasks += tasksToday.length;
     morning.set(userId, m);
   }
@@ -126,14 +129,14 @@ async function missionJobs(io, ctx, now, stats, morning) {
       if (inWindow(now, at)) {
         await remind(io, `task:${o.taskId}:${today}:remind`, ctx.providerId, {
           title: "Rappel de tâche", category: "tasks", offerId: ctx.offerId, ref: o.taskId,
-          message: o.reminder === "at" ? "Une tâche est prévue maintenant." : `Une tâche est prévue à ${hm(o.time)}.`,
+          message: o.reminder === "at" ? `${fam} : une tâche est prévue maintenant.` : `${fam} : une tâche est prévue à ${hm(o.time)}.`,
         }, now, stats);
       }
     }
     if (inWindow(now, lateAlertAt(o, slotsToday, today))) {
       await remind(io, `task:${o.taskId}:${today}:late`, ctx.providerId, {
         title: "Tâche en retard", category: "tasks", offerId: ctx.offerId, ref: o.taskId,
-        message: "Une tâche du jour n'est pas encore terminée. Mettez à jour son statut quand c'est fait.",
+        message: `${fam} : une tâche du jour n'est pas encore terminée. Mettez à jour son statut quand c'est fait.`,
       }, now, stats);
     }
   }

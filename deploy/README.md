@@ -153,6 +153,30 @@ dont vous gardez une copie en lieu sûr.
   instance : avec plusieurs instances, chacune compte séparément. Passer alors à un stockage partagé
   (Redis ou MongoDB). Le planificateur du calendrier, lui, est déjà protégé par un verrou en base.
 
+## Assistante ISD (module IA)
+
+Dans le chat, une question commençant par « @ISD » est posée à l'assistante ISD (Claude, d'Anthropic).
+Sans clé, elle répond quand même, sans IA, en expliquant la prochaine étape. Les relances des étapes
+en attente, les prestataires suggérés et les invitations n'utilisent pas l'IA et fonctionnent toujours.
+
+1. Créez une clé sur **console.anthropic.com** (compte au nom d'ISD) et fixez-y une **limite de dépense mensuelle**.
+2. Ajoutez-la dans `deploy/.env` (jamais dans Git) :
+   ```
+   ANTHROPIC_API_KEY=sk-ant-...
+   ```
+3. `sudo docker compose up -d` pour la prendre en compte.
+
+Réglages facultatifs dans `deploy/.env` :
+
+| Variable | Rôle | Par défaut |
+|---|---|---|
+| `ASSISTANT_MODEL` | Modèle Claude utilisé | `claude-opus-5-5` |
+| `ASSISTANT_DAILY_MAX` | Appels à l'IA par jour, tous utilisateurs confondus ; au-delà, réponses sans IA | `1000` |
+| `ASSISTANT_REMINDERS` | `0` coupe les relances automatiques dans le chat | relances actives |
+
+Chaque utilisateur peut poser 10 questions par heure. Les questions sont traitées hors de Côte
+d'Ivoire : la politique de confidentialité le mentionne, et le transfert est à déclarer à l'ARTCI.
+
 ## Paiement automatique CinetPay (plus tard)
 
 Quand ISD aura un compte CinetPay (entreprise enregistrée), ajoutez dans `deploy/.env` :

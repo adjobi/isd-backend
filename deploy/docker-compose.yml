@@ -50,6 +50,12 @@ services:
       CONTACT_EMAIL: ${CONTACT_EMAIL:-}
       CINETPAY_APIKEY: ${CINETPAY_APIKEY:-}
       CINETPAY_SITE_ID: ${CINETPAY_SITE_ID:-}
+      # Assistante ISD (module IA, Claude) : facultatif. Sans clé, réponses de secours sans IA ;
+      # relances, suggestions et invitations fonctionnent dans tous les cas.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ASSISTANT_MODEL: ${ASSISTANT_MODEL:-}
+      ASSISTANT_DAILY_MAX: ${ASSISTANT_DAILY_MAX:-}
+      ASSISTANT_REMINDERS: ${ASSISTANT_REMINDERS:-}
 
   caddy:
     image: caddy:2

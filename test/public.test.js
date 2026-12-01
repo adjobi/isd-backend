@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const request = require("supertest");
 const User = require("../models/User");
 const Setting = require("../models/Setting");
+const MissionReview = require("../models/MissionReview");
 const publicRoutes = require("../routes/publicRoutes");
 const { buildApp } = require("./helpers");
 
@@ -74,5 +75,33 @@ describe("Vitrine publique", () => {
     assert.deepEqual(res.body.communes.Cocody, { nanny: 3, tutor: 2 });
     assert.equal(res.body.pricing.ratePercent, 20);
     assert.equal(res.body.pricing.guaranteeDays, 30);
+  });
+
+  test("avis d'un prestataire : moyenne, nombre, nom de famille à l'initiale, coordonnées masquées", async () => {
+    let filter;
+    mock.method(User, "findOne", (f) => { filter = f; return q({ _id: PROVIDER._id }); });
+    mock.method(MissionReview, "find", () => {
+      const o = q([
+        { rating: 5, comment: "Très attentionnée, appelez-la au 07 01 02 03 04", family: { firstName: "Awa", lastName: "Koné" }, createdAt: new Date() },
+        { rating: 4, comment: "07 01 02 03 04", family: { firstName: "Ali", lastName: "B" }, createdAt: new Date() },
+      ]);
+      o.populate = () => o;
+      return o;
+    });
+    mock.method(MissionReview, "aggregate", async () => [{ _id: null, avg: 4.666, n: 3 }]);
+    const res = await request(app).get(`/api/public/providers/${PROVIDER._id}/reviews`);
+    assert.equal(res.status, 200);
+    assert.equal(res.body.total, 3);
+    assert.equal(res.body.average, 4.7);
+    assert.equal(res.body.reviews.length, 1, "un commentaire réduit à rien par le masquage est retiré");
+    assert.equal(res.body.reviews[0].family, "Awa K.");
+    assert.ok(!JSON.stringify(res.body).includes("0701020304") && !JSON.stringify(res.body).includes("07 01 02"));
+    assert.equal(filter.bannedAt, null, "comptes fermés jamais montrés");
+  });
+
+  test("avis : identifiant invalide ou prestataire absent : 404", async () => {
+    assert.equal((await request(app).get("/api/public/providers/abc/reviews")).status, 404);
+    mock.method(User, "findOne", () => q(null));
+    assert.equal((await request(app).get("/api/public/providers/64b0000000000000000000c9/reviews")).status, 404);
   });
 });

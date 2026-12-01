@@ -109,6 +109,45 @@ router.get("/providers/:id/photo", async (req, res) => {
   }
 });
 
+// Avis publiés d'un prestataire (fiche vue par une famille) : moyenne, nombre, derniers commentaires.
+// Nom de la famille réduit au prénom et à l'initiale ; coordonnées masquées dans les commentaires.
+const PROVIDER_REVIEWS = 10;
+router.get("/providers/:id/reviews", async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ message: "Prestataire introuvable" });
+    const id = req.params.id;
+    const data = await cached(`pr:${id}`, async () => {
+      const provider = await User.findOne({ _id: id, ...providerFilter(null, "") }).select("_id").lean();
+      if (!provider) return null;
+      const oid = new mongoose.Types.ObjectId(id);
+      const [list, stats] = await Promise.all([
+        MissionReview.find({ provider: id, status: "published", comment: { $nin: ["", null] } })
+          .sort({ createdAt: -1 }).limit(PROVIDER_REVIEWS).populate("family", "firstName lastName").lean(),
+        MissionReview.aggregate([
+          { $match: { provider: oid, status: "published" } },
+          { $group: { _id: null, avg: { $avg: "$rating" }, n: { $sum: 1 } } },
+        ]),
+      ]);
+      return {
+        total: stats[0]?.n || 0,
+        average: stats[0] ? Math.round(stats[0].avg * 10) / 10 : 0,
+        reviews: (list || []).filter((r) => r.family && !onlyMasks(maskContacts(r.comment || ""))).map((r) => ({
+          rating: r.rating,
+          comment: maskContacts(r.comment || ""),
+          family: shortName(r.family),
+          date: r.createdAt,
+        })),
+      };
+    });
+    if (!data) return res.status(404).json({ message: "Prestataire introuvable" });
+    res.set("Cache-Control", "public, max-age=60");
+    return res.json(data);
+  } catch (err) {
+    console.error("public provider reviews", err);
+    return res.status(500).json({ message: "Erreur serveur. Réessayez dans un instant." });
+  }
+});
+
 // Derniers avis publiés des familles (avec un commentaire), pour la vitrine.
 router.get("/reviews", async (req, res) => {
   try {

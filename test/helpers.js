@@ -28,6 +28,7 @@ const buildApp = () => {
   app.use("/api/admin", require("../routes/adminRoutes"));
   app.use("/api/missions", require("../routes/missionRoutes"));
   app.use("/api/calendar", require("../routes/calendarRoutes"));
+  app.use("/api/trust-contacts", require("../routes/trustContactRoutes"));
   app.use(bodyErrorHandler);
   return app;
 };

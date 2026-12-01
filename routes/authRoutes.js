@@ -10,6 +10,7 @@ const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
 const photoScan = require("../services/photoScan");
 const restricted = require("../middleware/restriction");
+const trust = require("../services/trustContacts");
 
 const PHOTO_REFUSED = "Photo refusée : elle contient un numéro, un email, un réseau social ou un code QR.";
 const PHOTO_TOO_LARGE = "Photo trop grande : choisissez une image plus petite.";
@@ -18,9 +19,14 @@ const BUSY = "Réessayez dans un instant.";
 const PHOTO_REASONS = { phone: "numéro", email: "email", handle: "@compte", link: "lien", social: "réseau social", qr: "code QR" };
 
 // Profil renvoyé à l'utilisateur lui-même : jamais l'historique anti-fraude ni la date de fermeture.
+// Contacts de confiance : jamais ici (seulement GET /api/trust-contacts/me) ; la nounou reçoit
+// trustContactsComplete pour être prévenue AVANT de postuler.
 function selfView(user) {
-  const { bannedAt, fraudLog, contactStrikes, password, photoPrevious, identityHashes, ...rest } = user;
-  return { ...rest, id: user._id, ...sanctions.publicSanction(user) };
+  const { bannedAt, fraudLog, contactStrikes, password, photoPrevious, identityHashes, trustContacts,
+    trustContactsConsentAt, trustContactsConsentVersion, trustContactsUpdatedAt, ...rest } = user;
+  const out = { ...rest, id: user._id, ...sanctions.publicSanction(user) };
+  if (user.role === "nanny") out.trustContactsComplete = trust.isComplete(user);
+  return out;
 }
 // Modifications de profil limitées par compte (anti-abus, essais répétés de coordonnées).
 const profileLimiter = require("../middleware/rateLimit")({
@@ -48,7 +54,7 @@ router.post("/login", login);
 // ======================
 router.get("/me", authMiddleware, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select("-password").lean();
+    const user = await User.findById(req.user.id).select("-password +trustContacts +trustContactsConsentAt").lean();
     if (!user) return res.status(404).json({ message: "Compte introuvable" });
     return res.json({ message: "Utilisateur connecté", user: selfView(user) });
   } catch (err) {
@@ -82,8 +88,13 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
     const { updates, errors, contact } = validateProfile(req.body, req.user.role);
     let code;
     const current = await User.findById(req.user.id)
-      .select(`firstName lastName isVerified phone photo ${PUBLIC_PROFILE_FIELDS.join(" ")}`).lean();
+      .select(`firstName lastName isVerified phone photo role ${PUBLIC_PROFILE_FIELDS.join(" ")} +trustContacts`).lean();
     if (!current) return res.status(404).json({ message: "Compte introuvable" });
+
+    // Nounou : le téléphone du compte ne peut pas être celui d'un de ses contacts de confiance.
+    if (updates.phone && Array.isArray(current.trustContacts) && current.trustContacts.some((c) => trust.samePhone(c.phone, updates.phone))) {
+      errors.phone = "Ce numéro est celui d'un de vos contacts de confiance : indiquez le vôtre.";
+    }
 
     // Numéro réparti entre plusieurs champs (ou avec les textes déjà enregistrés) : refus.
     checkSplitContact({ data: updates, stored: current, fields: SPLIT_PROFILE_FIELDS, errors, contact });
@@ -147,7 +158,7 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
       if (old.length) write.$push = { identityHashes: { $each: old, $slice: -20 } };
     }
     const user = await User.findByIdAndUpdate(req.user.id, write, { new: true, runValidators: true })
-      .select("-password")
+      .select("-password +trustContacts +trustContactsConsentAt")
       .lean();
     if (!user) return res.status(404).json({ message: "Compte introuvable" });
     // Photo antérieure à la date de version : on la date maintenant pour son adresse publique.

@@ -201,7 +201,8 @@ describe("GET /api/auth/me", () => {
     });
     const res = await request(app).get("/api/auth/me").set("Authorization", `Bearer ${NANNY}`);
     assert.equal(res.status, 200);
-    assert.equal(selected, "-password");
+    // Contacts de confiance lus pour trustContactsComplete, jamais renvoyés.
+    assert.equal(selected, "-password +trustContacts +trustContactsConsentAt");
     assert.equal(res.body.user.firstName, "Aya");
     assert.equal(res.body.user.id, ID);
   });

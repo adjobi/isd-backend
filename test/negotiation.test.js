@@ -9,6 +9,11 @@ const { ChatSession, ChatMessage } = require("../models/Chat");
 const apps = require("../services/applications");
 const chat = require("../services/chat");
 const { tokenFor, buildApp } = require("./helpers");
+const trust = require("../services/trustContacts");
+const COMPLETE_NANNY = {
+  role: "nanny", trustContactsConsentAt: new Date(),
+  trustContacts: [{ _id: "c1", firstName: "Aya", lastName: "Koné", phone: "+2250711111111", relation: "sibling" }, { _id: "c2", firstName: "Paul", lastName: "Traoré", phone: "+2250522222222", relation: "parent" }],
+};
 
 const app = buildApp();
 const FAMILY_ID = "64b0000000000000000000a1";
@@ -39,6 +44,8 @@ const fakeOffer = (extra = {}) => ({
 
 // Base simulée : offre, discussions par prestataire, messages, notifications.
 const setup = (offer, { sessions = {}, pricingType = "month", familyOffers = [] } = {}) => {
+  // Nounous avec leurs deux contacts de confiance (barrière testée dans test/trust-contacts.test.js).
+  mock.method(trust, "loadNanny", async () => COMPLETE_NANNY);
   mock.method(Offer, "findById", async () => offer);
   // Discussions de la famille sur ses autres offres (plafond de 6)
   const familyQuery = mock.method(Offer, "find", () => ({ select() { return this; }, lean: async () => familyOffers }));

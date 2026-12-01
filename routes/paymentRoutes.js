@@ -20,6 +20,8 @@ const reviews = require("../services/reviews");
 const { maskForDisplay } = require("../validators/contact");
 const { screenField, newContactReport, CONTACT_MESSAGE } = require("../validators/profile");
 const sanctions = require("../services/sanctions");
+const trust = require("../services/trustContacts");
+const TrustCheck = require("../models/TrustCheck");
 
 const OPERATORS = ["wave", "orange", "mtn", "moov"];
 const MAX_DECLARATIONS = 5;
@@ -247,6 +249,97 @@ router.get("/:offerId/contacts", auth, async (req, res) => {
 });
 
 // ================================
+// CONTACTS DE CONFIANCE DE LA NOUNOU : facture réglée ET engagements validés par les deux parties
+// (mission active ou en préavis). Famille : noms, téléphones, cases « J'ai appelé » et sa note.
+// Nounou : où en sont les appels (prénom et lien seulement). Plus rien après la fin de la mission.
+// ================================
+// Contexte, ou réponse d'erreur envoyée (renvoie {}). Lecture seule (aucune facture créée ici).
+async function loadTrust(req, res) {
+  const invoice = await Invoice.findOne({ offerId: req.params.offerId }).lean();
+  const role = payment.invoiceRole(invoice, req.user.id);
+  if (!invoice || !role) { res.status(404).json({ message: "Mission introuvable" }); return {}; }
+  const offer = await Offer.findById(invoice.offerId).select("serviceType").lean();
+  const contract = invoice.status === "paid" ? await Contract.findOne({ offerId: invoice.offerId }).lean() : null;
+  const serviceType = contract?.terms?.serviceType || offer?.serviceType;
+  if (serviceType !== "nanny") { res.status(404).json({ ...trust.NOT_APPLICABLE }); return {}; }
+  const partiesMatch = !!contract && String(contract.family) === String(invoice.family) && String(contract.provider) === String(invoice.provider);
+  if (invoice.status !== "paid" || !partiesMatch) { res.status(403).json({ ...trust.NOT_READY }); return {}; }
+  const state = engagement.stateOf(contract);
+  if (state === "ended") { res.status(403).json(MISSION_ENDED); return {}; }
+  // Engagements confirmés par les DEUX parties (une fin programmée sans double confirmation ne suffit pas).
+  if (!engagement.bothAccepted(contract) || (state !== "active" && state !== "ending")) { res.status(403).json({ ...trust.NOT_READY }); return {}; }
+  const nanny = await trust.loadNanny(contract.provider);
+  return { invoice, role, contract, nanny };
+}
+
+router.get("/:offerId/trust-contacts", auth, async (req, res) => {
+  try {
+    const { role, contract, nanny } = await loadTrust(req, res);
+    if (!contract) return undefined;
+    return res.json(trust.missionView(nanny, await trust.checksOf(contract._id), role));
+  } catch (err) {
+    return trustError(res, err);
+  }
+});
+
+const trustError = (res, err) => {
+  // Jamais de nom, numéro ni note dans les journaux.
+  console.error("contacts de confiance :", err?.name || "erreur", err?.code || "");
+  return res.status(500).json({ message: "Erreur serveur. Réessayez dans un instant." });
+};
+
+router.param("contactId", (req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: "Identifiant invalide" });
+  return next();
+});
+
+// « J'ai appelé » (et note facultative) : famille seulement. La nounou est prévenue à la première
+// coche de chaque contact (sans nom ni note). Historique conservé.
+const trustCheckLimiter = require("../middleware/rateLimit")({
+  windowMs: 60 * 60 * 1000, max: 60, key: (req) => req.user?.id,
+  message: "Trop de mises à jour en peu de temps. Réessayez dans une heure.",
+});
+router.put("/:offerId/trust-contacts/:contactId/check", auth, restricted, trustCheckLimiter, async (req, res) => {
+  try {
+    const called = req.body?.called;
+    const note = trust.readNote(req.body?.note);
+    const errors = {};
+    if (typeof called !== "boolean") errors.called = "Réponse invalide.";
+    if (note.error) errors.note = note.error;
+    if (Object.keys(errors).length) return res.status(400).json({ message: Object.values(errors)[0], errors });
+
+    const { role, contract, nanny } = await loadTrust(req, res);
+    if (!contract) return undefined;
+    if (role !== "family") return res.status(403).json({ message: "Seule la famille coche les appels des contacts de confiance." });
+    if (!trust.isComplete(nanny)) return res.status(409).json({ code: "trust_contacts_missing", message: trust.MISSING_MESSAGE });
+    const contact = nanny.trustContacts.find((c) => String(c._id) === String(req.params.contactId));
+    if (!contact) return res.status(404).json({ message: "Contact introuvable. Rechargez la page." });
+
+    const now = new Date();
+    const key = { contractId: contract._id, contactId: contact._id };
+    const existing = await TrustCheck.findOne(key).lean();
+    const set = { calledAt: called ? existing?.calledAt || now : null };
+    if (!note.keep) set.note = note.value;
+    const changed = !existing || !!existing.calledAt !== called;
+    await TrustCheck.findOneAndUpdate(key, {
+      $set: set,
+      $setOnInsert: { offerId: contract.offerId, family: contract.family, provider: contract.provider },
+      ...(changed ? { $push: { history: { $each: [{ called, at: now }], $slice: -50 } } } : {}),
+    }, { upsert: true, new: true, setDefaultsOnInsert: true });
+    // Première coche de ce contact : la nounou est prévenue une seule fois.
+    if (called) {
+      // Instantané minimal figé (prénom, nom, lien, numéro masqué) : trace ISD si le contact change.
+      const first = await TrustCheck.findOneAndUpdate({ ...key, firstCalledAt: null }, { $set: { firstCalledAt: now, snapshot: trust.snapshotOf(contact) } }, { new: true });
+      if (first) await chat.notify(contract.provider, trust.CALLED.title, trust.CALLED.message, contract.offerId, null, "system_alert");
+    }
+    return res.json(trust.missionView(nanny, await trust.checksOf(contract._id), "family"));
+  } catch (err) {
+    if (err?.code === 11000) return res.status(409).json({ message: "Mise à jour simultanée : réessayez." });
+    return trustError(res, err);
+  }
+});
+
+// ================================
 // RÉCAPITULATIF DES ENGAGEMENTS (modèle Contract) : ISD retrace l'accord des deux parties
 // ================================
 const NOT_YET = "Le récapitulatif des engagements est disponible après le paiement de la facture ISD.";
@@ -382,6 +475,8 @@ router.post("/:offerId/contract/accept", auth, async (req, res) => {
   try {
     const { invoice, role, contract } = await loadContract(req, res);
     if (!contract) return undefined;
+    // Nounou sans ses deux contacts de confiance : pas de confirmation des engagements.
+    if (role === "provider" && !(await trust.requireComplete(req, res))) return undefined;
     const r = engagement.applyAccept(contract, role, req.body?.noticeDays);
     if (r.error) return contractError(res, r);
     if (!r.noop) {
@@ -584,3 +679,4 @@ router.post("/:offerId/replacement", auth, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.trustCheckLimiter = trustCheckLimiter;

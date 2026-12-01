@@ -8,7 +8,9 @@ const scheduler = require("../services/calendar/scheduler");
 
 const M = (n) => require(`../models/${n}`);
 const MODELS = ["Contract", "Invoice", "Notification", "MissionCalendar", "PlanException", "MissionTask", "TaskOccurrence", "CheckIn", "DailyLog", "ChildSheet",
-  "Absence", "SalaryPayment", "SchoolEntry", "SchoolReport", "CalendarPreference", "SchedulerLock", "ReminderLog"].map(M);
+  "Absence", "SalaryPayment", "SchoolEntry", "SchoolReport", "CalendarPreference", "SchedulerLock", "ReminderLog",
+  // Contacts de confiance (rappels et purge du même planificateur) : aussi en mémoire.
+  "User", "TrustCheck"].map(M);
 const [Contract, Invoice, Notification, MissionCalendar, , MissionTask, , CheckIn, DailyLog, ChildSheet, , SalaryPayment, SchoolEntry, SchoolReport, CalendarPreference, SchedulerLock, ReminderLog] = MODELS;
 
 const FAMILY = "64b0000000000000000000a1";

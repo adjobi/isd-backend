@@ -5,6 +5,7 @@ const throttle = require("../services/loginThrottle");
 const twoFactor = require("../services/twoFactor");
 const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
+const trust = require("../services/trustContacts");
 const { readText, readList, readName, readPhone, newContactReport, checkSplitContact } = require("../validators/profile");
 
 // Durée des sessions : 7 jours pour l'app, 12 h pour l'Espace ISD (droits d'administration).
@@ -229,7 +230,7 @@ exports.login = async (req, res) => {
       });
     }
 
-    return res.json(session(user, { team: teamLogin }));
+    return res.json(session(user, { team: teamLogin, trustComplete: await trustCompleteOf(user) }));
 
   } catch (err) {
     console.error("login", err);
@@ -239,7 +240,18 @@ exports.login = async (req, res) => {
 
 // Jeton de session et profil renvoyés à l'app après une connexion réussie.
 // `mfa` : le code de double authentification a été vérifié (exigé pour l'Espace ISD).
-function session(user, { team = false, mfa = false } = {}) {
+// Nounou : contacts de confiance complets ? (indicateur seulement ; jamais bloquant pour la connexion)
+async function trustCompleteOf(user) {
+  if (user?.role !== "nanny") return undefined;
+  try {
+    return trust.isComplete(await trust.loadNanny(user._id));
+  } catch {
+    return false;
+  }
+}
+exports.trustCompleteOf = trustCompleteOf;
+
+function session(user, { team = false, mfa = false, trustComplete } = {}) {
   const token = jwt.sign(
     { id: user._id, role: user.role, ...(team ? { team: true } : {}), ...(mfa ? { mfa: true } : {}) },
     process.env.JWT_SECRET,
@@ -264,6 +276,7 @@ function session(user, { team = false, mfa = false } = {}) {
       isProfileCompleted: user.isProfileCompleted,
       isAdmin: !!user.isAdmin,
       twoFactorEnabled: !!user.twoFactorEnabled,
+      ...(user.role === "nanny" ? { trustContactsComplete: !!trustComplete } : {}),
       ...sanctions.publicSanction(user),
     },
   };
@@ -299,7 +312,7 @@ exports.loginTwoFactor = async (req, res) => {
 
     const full = await User.findById(user._id);
     if (full?.bannedAt) return res.status(403).json({ code: "banned", message: sanctions.BANNED_MESSAGE });
-    const out = session(full, { team: challenge.team, mfa: true });
+    const out = session(full, { team: challenge.team, mfa: true, trustComplete: await trustCompleteOf(full) });
     if (via === "recovery") {
       const left = (user.twoFactor.recoveryCodes || []).length - 1;
       out.recoveryCodesLeft = left;

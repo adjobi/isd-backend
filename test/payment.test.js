@@ -332,6 +332,11 @@ describe("Contrat", () => {
     const contract = { terms: {}, acceptedAt: { family: null, provider: null }, markModified() {}, async save() {} };
     mock.method(Contract, "findOne", async () => contract);
     mock.method(ChatSession, "findOne", async () => null);
+    // Nounou avec ses deux contacts de confiance (barrière testée dans test/trust-contacts.test.js).
+    mock.method(require("../services/trustContacts"), "loadNanny", async () => ({
+      role: "nanny", trustContactsConsentAt: new Date(),
+      trustContacts: [{ _id: "c1", firstName: "Aya", lastName: "Koné", phone: "+2250711111111", relation: "sibling" }, { _id: "c2", firstName: "Paul", lastName: "Traoré", phone: "+2250522222222", relation: "parent" }],
+    }));
     const notifs = mock.method(Notification, "create", async () => ({}));
     // Le préavis doit être choisi avant de confirmer
     assert.equal((await as("post", `/api/payments/${OFFER_ID}/contract/accept`, NANNY)).status, 400);

@@ -537,7 +537,8 @@ describe("Vérification d'identité : profil et actions", () => {
   const kinds = async (token = NANNY) => (await as("get", "/api/actions", token)).body.actions;
 
   test("action « identity » pour un prestataire non vérifié sans demande", async () => {
-    actionMocks({ _id: NANNY_ID, role: "nanny", isVerified: false, createdAt: new Date() }, null);
+    // Contacts de confiance renseignés : seule l'action « identity » est attendue.
+    actionMocks({ _id: NANNY_ID, role: "nanny", isVerified: false, createdAt: new Date(), trustContacts: [{ _id: "64b00000000000000000c0a1", firstName: "Aya", lastName: "Koné", phone: "+2250711111111", relation: "sibling" }, { _id: "64b00000000000000000c0a2", firstName: "Paul", lastName: "Traoré", phone: "+2250522222222", relation: "parent" }], trustContactsConsentAt: new Date() }, null);
     const [a] = await kinds();
     assert.equal(a.kind, "identity");
     assert.equal(a.id, "identity");

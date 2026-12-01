@@ -9,6 +9,7 @@ const reviews = require("../services/reviews");
 const Notification = require("../models/Notification");
 const BookingReview = require("../models/BookingReview");
 const { maskName, toPlain } = require("../utils/names");
+const trust = require("../services/trustContacts");
 
 // Autre partie d'une réservation : profil public seulement (jamais téléphone, email ni mot de passe),
 // nom réduit à l'initiale (pas de facture ISD réglée sur une réservation).
@@ -194,6 +195,8 @@ exports.providerAction = async (req, res) => {
     if (!booking) return res.status(404).json({ message: "Réservation introuvable" });
     if (String(booking.providerId) !== String(req.user.id)) return res.status(403).json({ message: "Vous n'êtes pas autorisé à modifier cette réservation" });
     if (booking.status !== "pending") return res.status(409).json({ message: "Cette demande a déjà reçu une réponse." });
+    // Nounou qui accepte une réservation : contacts de confiance exigés (refuser reste possible).
+    if (status === "accepted" && !(await trust.requireComplete(req, res))) return undefined;
     booking.status = status;
     await booking.save();
     res.json(booking);

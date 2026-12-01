@@ -37,7 +37,7 @@ const ACTIVITIES = ["jeux", "lecture", "dessin", "musique", "sortie", "parc", "d
 const HOMEWORK = ["oui", "non", "partiel"];
 const DIFFICULTY = ["facile", "moyen", "difficile"];
 const ABSENCE_REASONS = ["maladie", "urgence_familiale", "autre"];
-const CATEGORIES = ["morning", "tasks", "checkin", "daily_log", "absences", "planning", "salary", "school", "child_sheet"];
+const CATEGORIES = ["morning", "tasks", "checkin", "daily_log", "absences", "planning", "salary", "school", "child_sheet", "trust"];
 const EVENT_KINDS = ["unavailable", "appointment", "other"];
 const MAX_WINDOW_DAYS = 62;
 

@@ -248,7 +248,7 @@ describe("Actions en attente", () => {
     mock.method(Contract, "find", () => q([]));
     mock.method(User, "find", () => q([{ _id: FAMILY_ID, firstName: "Marie", lastName: "Yao" }]));
     // Identité déjà vérifiée : pas d'action « identity » (voir test/identity.test.js)
-    mock.method(User, "findById", () => q({ _id: PROVIDER_ID, role: "nanny", isVerified: true }));
+    mock.method(User, "findById", () => q({ _id: PROVIDER_ID, role: "nanny", isVerified: true, trustContacts: [{ _id: "64b00000000000000000c0a1", firstName: "Aya", lastName: "Koné", phone: "+2250711111111", relation: "sibling" }, { _id: "64b00000000000000000c0a2", firstName: "Paul", lastName: "Traoré", phone: "+2250522222222", relation: "parent" }], trustContactsConsentAt: new Date() }));
     mock.method(require("../models/IdentityCheck"), "findOne", () => q(null));
     const res = await as("get", "/api/actions", NANNY);
     assert.deepEqual(res.body.actions.map((a) => a.kind), ["counter_offer", "start_date_reply"]);

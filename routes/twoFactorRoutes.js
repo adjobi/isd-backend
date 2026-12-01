@@ -109,7 +109,7 @@ router.post("/2fa/enable", authMiddleware, async (req, res) => {
     await log(req, user, "2fa_enabled");
     user.twoFactorEnabled = true;
     // Le code vient d'être vérifié : nouvelle session « vérifiée » (12 h, comme l'Espace ISD).
-    const s = session(user, { team: true, mfa: true });
+    const s = session(user, { team: true, mfa: true, trustComplete: await require("../controllers/authController").trustCompleteOf(user) });
     return res.json({ message: "Double authentification activée.", recoveryCodes: r.codes, token: s.token, user: s.user });
   } catch (err) { return fail(res, "POST /auth/2fa/enable", err); }
 });

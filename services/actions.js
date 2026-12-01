@@ -8,8 +8,11 @@ const User = require("../models/User");
 const { ChatSession } = require("../models/Chat");
 const MissionReview = require("../models/MissionReview");
 const IdentityCheck = require("../models/IdentityCheck");
+const TrustCheck = require("../models/TrustCheck");
 const { reviewOpensAt } = require("./reviews");
 const { stageOf, turnOf, lastBy } = require("./applications");
+const trust = require("./trustContacts");
+const { stateOf, bothAccepted } = require("./engagement");
 
 const idOf = (v) => String(v?._id || v);
 const shortName = (u) => (u ? [u.firstName, u.lastName ? `${u.lastName[0]}.` : ""].filter(Boolean).join(" ") : "");
@@ -18,7 +21,7 @@ const formatDay = (d) => new Date(d).toLocaleDateString("fr-FR", { weekday: "lon
 
 // Ordre d'affichage : ce qui bloque l'autre partie ou engage de l'argent d'abord.
 const PRIORITY = {
-  end_response: 1, payment_rejected: 2, payment: 3, notice_confirm: 4, engagements: 5,
+  end_response: 1, payment_rejected: 2, payment: 3, notice_confirm: 4, engagements: 5, trust_calls: 5, trust_contacts: 5,
   applications: 6, counter_offer: 6, mission_confirm: 6, salary_propose: 6, start_date_reply: 7, start_date_propose: 8, review: 9,
   identity: 10,
 };
@@ -43,7 +46,7 @@ async function pendingActions(userId, tokenRole) {
       .select("_id offerId familyId providerId startDateProposal createdAt").lean(),
     isFamily ? Invoice.find({ family: me, status: { $in: ["pending", "rejected"] } }).select("offerId status amount reference updatedAt").lean() : [],
     Contract.find({ [isFamily ? "family" : "provider"]: me, $or: [{ endedAt: null }, { endedAt: { $gt: new Date() } }] })
-      .select("offerId family provider acceptedAt terms.noticeDays terms.noticeSetBy termination endedAt updatedAt").lean(),
+      .select("offerId family provider acceptedAt terms.noticeDays terms.noticeSetBy terms.serviceType termination endedAt updatedAt").lean(),
     // Missions sur lesquelles la famille peut donner son avis
     isFamily
       ? Contract.find({ family: me, "acceptedAt.family": { $ne: null }, "acceptedAt.provider": { $ne: null } })
@@ -189,10 +192,34 @@ async function pendingActions(userId, tokenRole) {
     });
   }
 
+  // Contacts de confiance à appeler (famille) : mission de nounou en cours, engagements validés,
+  // tant que les deux contacts ne sont pas cochés. Aucun nom ni numéro de contact dans l'action.
+  if (isFamily) {
+    const running = contracts.filter((c) => c.terms?.serviceType === "nanny" && bothAccepted(c) && ["active", "ending"].includes(stateOf(c)));
+    if (running.length) {
+      const providerIds = [...new Set(running.map((c) => idOf(c.provider)))];
+      const [nannies, checks] = await Promise.all([
+        User.find({ _id: { $in: providerIds } }).select("role +trustContacts +trustContactsConsentAt").lean(),
+        TrustCheck.find({ contractId: { $in: running.map((c) => c._id) } }).select("contractId contactId calledAt").lean(),
+      ]);
+      for (const c of running) {
+        const nanny = nannies.find((u) => idOf(u) === idOf(c.provider));
+        if (!trust.isComplete(nanny)) continue; // ancienne candidature : rien à appeler (carte « Mission »)
+        if (trust.allCalled(nanny, checks.filter((k) => idOf(k.contractId) === idOf(c)))) continue;
+        add({
+          kind: "trust_calls", params: { offerId: idOf(c.offerId) }, at: trust.validatedAt(c) || c.updatedAt,
+          title: `Appelez les contacts de confiance de ${nameOf(c.provider)}`,
+          text: "Deux appels rapides avant de lui confier votre enfant. Cochez « J'ai appelé » après chacun.",
+          cta: "Voir les contacts", route: "Mission",
+        });
+      }
+    }
+  }
+
   // Vérification d'identité (prestataire non vérifié, sans demande en cours ni refus récent)
   if (!isFamily) {
     const [user, check] = await Promise.all([
-      User.findById(me).select("role isVerified createdAt").lean(),
+      User.findById(me).select("role isVerified createdAt +trustContacts +trustContactsConsentAt").lean(),
       IdentityCheck.findOne({ user: me }).sort({ submittedAt: -1 }).select("status decidedAt submittedAt").lean(),
     ]);
     const recentlyRejected = check?.status === "rejected" && now - new Date(check.decidedAt || check.submittedAt).getTime() < IDENTITY_RETRY_MS;
@@ -201,6 +228,15 @@ async function pendingActions(userId, tokenRole) {
         kind: "identity", id: "identity", params: {}, at: check?.decidedAt || user.createdAt,
         title: "Faites vérifier votre identité",
         text: "Les familles choisissent plus souvent un profil vérifié.", cta: "Vérifier mon identité", route: "IdentityVerification",
+      });
+    }
+    // Nounou sans ses deux contacts de confiance : elle ne peut pas postuler.
+    if (user?.role === "nanny" && !trust.isComplete(user)) {
+      add({
+        kind: "trust_contacts", id: "trust_contacts", params: {}, at: user.createdAt,
+        title: "Ajoutez vos deux contacts de confiance",
+        text: "Les familles les appellent avant de vous confier leur enfant. Ils sont nécessaires pour postuler.",
+        cta: "Ajouter mes contacts", route: "TrustContacts",
       });
     }
   }

@@ -56,6 +56,28 @@ const userSchema = new mongoose.Schema(
     pricingAmount: { type: Number },
 
     // ======================
+    // CONTACTS DE CONFIANCE (nounous uniquement, services/trustContacts.js)
+    // Deux proches que la famille appelle avant de confier son enfant. Jamais sélectionnés par
+    // défaut (select: false) : ils ne sortent QUE par /api/trust-contacts/me (la nounou),
+    // /api/payments/:offerId/trust-contacts (la famille, engagements validés) et la vue contrat admin.
+    // Aucune valeur écrite pour les comptes existants (default: undefined).
+    // ======================
+    trustContacts: {
+      type: [new mongoose.Schema({
+        firstName: { type: String, required: true, trim: true, maxlength: 40 },
+        lastName: { type: String, required: true, trim: true, maxlength: 40 },
+        phone: { type: String, required: true },           // normalisé +225XXXXXXXXXX
+        relation: { type: String, enum: ["parent", "sibling", "spouse", "uncle_aunt", "cousin", "grandparent", "former_employer", "other"], required: true },
+        relationOther: { type: String, default: null, maxlength: 40 },
+      })],
+      default: undefined,
+      select: false,
+    },
+    trustContactsConsentAt: { type: Date, default: null, select: false },
+    trustContactsConsentVersion: { type: String, default: null, select: false }, // version du texte de consentement
+    trustContactsUpdatedAt: { type: Date, default: null, select: false },
+
+    // ======================
     // MARKETPLACE STATUS
     // ======================
     availability: { type: String, enum: ["available", "busy", "away", "holiday"], default: "available" },

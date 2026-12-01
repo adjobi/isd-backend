@@ -18,6 +18,7 @@ const restricted = require("../middleware/restriction");
 const { maskName, hidePendingPhoto } = require("../utils/names");
 const { maskForDisplay: maskContacts } = require("../validators/contact");
 const rateLimit = require("../middleware/rateLimit");
+const trust = require("../services/trustContacts");
 
 // Champs d'une famille visibles par les prestataires : jamais de téléphone ni d'email.
 const PUBLIC_FAMILY_FIELDS = "firstName lastName city commune photo photoStatus";
@@ -471,6 +472,8 @@ router.delete("/:id", auth, async (req, res) => {
 router.post("/:id/apply", auth, restricted, applyLimiter, async (req, res) => {
   try {
     if (!providerOnly(req, res)) return undefined;
+    // Nounou sans ses deux contacts de confiance : pas de candidature (403 trust_contacts_required).
+    if (!(await trust.requireComplete(req, res))) return undefined;
     const offer = await Offer.findById(req.params.id);
     if (!offer) return res.status(404).json({ message: "Offre introuvable" });
     if (offer.status !== "open") return res.status(400).json({ message: "Cette offre est fermée" });
@@ -563,6 +566,8 @@ router.post("/:offerId/applications/:providerId/mission-agreement", auth, restri
     if (typeof agree !== "boolean") return res.status(400).json({ message: "Réponse invalide", errors: { agree: "Réponse invalide" } });
     const { actor, offer, app } = await loadApplication(req, res, req.params);
     if (!offer) return undefined;
+    // Accord de la nounou sur la mission : contacts de confiance exigés (retirer son accord reste possible).
+    if (actor === "provider" && agree && !(await trust.requireComplete(req, res))) return undefined;
     if (offer.status !== "open") return res.status(400).json({ message: "Cette offre est fermée" });
     const stage = apps.stageOf(app);
     if (stage === "salary") {
@@ -640,6 +645,8 @@ router.post("/:offerId/applications/:providerId/counter", auth, restricted, asyn
   try {
     const { actor, offer, app } = await loadApplication(req, res, req.params);
     if (!offer) return undefined;
+    // Proposition de salaire de la nounou (que la famille pourrait accepter) : contacts exigés.
+    if (actor === "provider" && !(await trust.requireComplete(req, res))) return undefined;
     if (offer.status !== "open") return res.status(400).json({ message: "Cette offre est fermée" });
     const stage = apps.stageOf(app);
     if (!apps.OPEN_STAGES.includes(stage)) return res.status(400).json({ message: "Cette candidature a déjà été traitée" });
@@ -701,6 +708,8 @@ async function acceptPrice(req, res, providerId, roles, where) {
   try {
     const { actor, offer, app } = await loadApplication(req, res, { offerId: req.params.offerId || req.params.id, providerId, roles });
     if (!offer) return undefined;
+    // La nounou conclut l'accord (proposition directe ou salaire de la famille) : contacts exigés.
+    if (actor === "provider" && !(await trust.requireComplete(req, res))) return undefined;
     if (offer.status !== "open") return res.status(400).json({ message: "Cette offre est fermée" });
     const stage = apps.stageOf(app);
     if (!apps.OPEN_STAGES.includes(stage)) return res.status(404).json({ message: "Candidature introuvable ou déjà traitée" });

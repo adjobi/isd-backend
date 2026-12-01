@@ -25,6 +25,8 @@ const occ = require("./occurrences");
 const view = require("./view");
 const school = require("./school");
 const { notify, prefsOf, inQuietHours } = require("./notify");
+const TrustCheck = require("../../models/TrustCheck");
+const trust = require("../trustContacts");
 
 const OWNER = `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString("hex")}`;
 const LOCK = "calendar";
@@ -205,6 +207,64 @@ async function missionJobs(io, ctx, now, stats, morning) {
   }
 }
 
+// Contacts de confiance (mission de nounou, famille) tant que les deux contacts ne sont pas cochés :
+// 1) « validated » : dès que possible après la validation des engagements (hors heures calmes),
+//    seulement si elle date de moins de 7 jours (pas de rattrapage massif) ;
+// 2) « eve » : la veille du premier créneau confirmé (ou de la date de début sans planning) à 18:00,
+//    jamais pour une veille antérieure à la mise en ligne (TRUST_LAUNCH_AT).
+// Nounou sans contacts (ancienne candidature) : aucun rappel. Message neutre, catégorie « trust ».
+const TRUST_EVE_TIME = "18:00";
+const TRUST_EVE_HORIZON_DAYS = 31;
+async function trustJobs(io, ctx, now, stats) {
+  if (ctx.serviceType !== "nanny") return;
+  const validated = trust.validatedAt(ctx.contract);
+  if (!validated || now < validated) return;
+  const from = ctx.startDate || t.dateOf(validated);
+  const recent = now - validated <= trust.REMINDER_MAX_AGE_MS;
+  const eveKey = `trust:eve:${ctx.contractId}`;
+  // Au-delà de l'horizon du premier créneau : plus rien à envoyer pour cette mission.
+  const eveOpen = now < t.instant(t.addDays(from, TRUST_EVE_HORIZON_DAYS), "00:00")
+    && !(await ReminderLog.findOne({ key: eveKey }).select("_id").lean());
+  if (!recent && !eveOpen) return;
+  const nanny = await trust.loadNanny(ctx.providerId);
+  if (!trust.isComplete(nanny)) return;
+  if (trust.allCalled(nanny, await trust.checksOf(ctx.contractId))) return;
+  const payload = { title: trust.REMINDER.title, message: trust.REMINDER.message, category: "trust", offerId: ctx.offerId };
+  if (recent) await remind(io, `trust:validated:${ctx.contractId}`, ctx.familyId, payload, now, stats);
+  if (!eveOpen) return;
+
+  // Premier créneau confirmé (planning des deux parties), sinon la date de début.
+  let first = null;
+  const cal = await view.calendarOf(ctx);
+  if ((cal?.versions || []).length) {
+    const { slots } = await view.loadSlots(ctx, from, t.addDays(from, TRUST_EVE_HORIZON_DAYS), { cal });
+    first = slots.filter(occ.isWorking).map((s) => s.date).sort()[0] || null;
+  } else {
+    first = ctx.startDate;
+  }
+  if (!first) return;
+  const at = t.instant(t.addDays(first, -1), TRUST_EVE_TIME);
+  if (at < trust.TRUST_LAUNCH_AT) return;
+  if (inWindow(now, at)) await remind(io, eveKey, ctx.familyId, payload, now, stats);
+}
+
+// Suivi des appels (TrustCheck) : supprimé 30 jours après la fin effective (ou si la mission a
+// disparu) ; expireAt (index TTL) posé dès qu'une fin est connue, seconde sécurité.
+async function purgeTrustChecks(now = new Date()) {
+  const ids = await TrustCheck.distinct("contractId", {});
+  let purged = 0;
+  for (const id of ids) {
+    const c = await Contract.findById(id).select("endedAt").lean();
+    if (!c || (c.endedAt && retentionEnd(c.endedAt) <= now)) {
+      const r = await TrustCheck.deleteMany({ contractId: id });
+      purged += r?.deletedCount || 0;
+    } else if (c.endedAt) {
+      await TrustCheck.updateMany({ contractId: id }, { $set: { expireAt: retentionEnd(c.endedAt) } });
+    }
+  }
+  return purged;
+}
+
 // Fiches enfant : supprimées 30 jours après la fin effective (ou si la mission a disparu) ;
 // expireAt (index TTL) posé dès qu'une fin est connue, seconde sécurité si ce passage ne tourne pas.
 const retentionEnd = (endedAt) => new Date(new Date(endedAt).getTime() + CHILD_RETENTION_DAYS * t.DAY_MS);
@@ -268,10 +328,16 @@ async function tick(io, now = new Date(), { force = false } = {}) {
         continue;
       }
       if (state !== "active" && state !== "ending") continue;
+      const ctx = contextOf({ invoice: null, contract, role: "family", state, now });
       try {
-        await missionJobs(io, contextOf({ invoice: null, contract, role: "family", state, now }), now, stats, morning);
+        await missionJobs(io, ctx, now, stats, morning);
       } catch (err) {
         console.error("planificateur calendrier (mission) :", err?.name || "erreur", err?.code || "");
+      }
+      try {
+        await trustJobs(io, ctx, now, stats);
+      } catch (err) {
+        console.error("planificateur (contacts de confiance) :", err?.name || "erreur", err?.code || "");
       }
       if (!(await renew(now))) { stats.lost = true; break; } // verrou repris par une autre instance
     }
@@ -288,6 +354,11 @@ async function tick(io, now = new Date(), { force = false } = {}) {
     if (force || now.getTime() - lastPurge > 60 * 60 * 1000) {
       stats.purged = await purgeChildSheets(now);
       stats.logsPurged = await purgeDailyLogs(now);
+      try {
+        stats.trustPurged = await purgeTrustChecks(now);
+      } catch (err) {
+        console.error("purge des contacts de confiance :", err?.name || "erreur", err?.code || "");
+      }
       lastPurge = now.getTime();
     }
   } finally {
@@ -308,4 +379,4 @@ function start(io, { intervalMs = INTERVAL_MS } = {}) {
 }
 function stop() { if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, tick, lateAlertAt, acquire, renew, release, once, purgeChildSheets, purgeDailyLogs, LOCK_TTL_MS, OWNER, CHILD_RETENTION_DAYS };
+module.exports = { start, stop, tick, lateAlertAt, acquire, renew, release, once, purgeChildSheets, purgeDailyLogs, purgeTrustChecks, trustJobs, LOCK_TTL_MS, OWNER, CHILD_RETENTION_DAYS };

@@ -35,6 +35,8 @@ const { getPricing, validatePricing, launchActive } = require("../services/prici
 const stats = require("../services/stats");
 const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
+const trust = require("../services/trustContacts");
+const TrustCheck = require("../models/TrustCheck");
 
 const STATUSES = ["submitted", "pending", "paid", "rejected", "waived"];
 
@@ -347,11 +349,27 @@ router.get("/identity", async (req, res) => {
       ? new Set((await User.find({ _id: { $in: userIds }, photo: { $nin: ["", null] } }).select("_id").lean()).map((u) => String(u._id)))
       : new Set();
     const pending = await IdentityCheck.countDocuments({ status: "pending" });
+    // Nounous : contacts de confiance renseignés ? (indicateur seulement, jamais les contacts)
+    const nannyIds = list.filter((c) => c.user?.role === "nanny").map((c) => c.user._id);
+    // Projection côté base (nombre de contacts + consentement) : aucun téléphone n'est chargé.
+    let trustDone = new Set();
+    if (nannyIds.length) {
+      try {
+        const rows = await User.aggregate([
+          { $match: { _id: { $in: nannyIds.map((id) => new mongoose.Types.ObjectId(String(id))) } } },
+          { $project: { n: { $size: { $ifNull: ["$trustContacts", []] } }, consent: { $ne: [{ $ifNull: ["$trustContactsConsentAt", null] }, null] } } },
+        ]);
+        trustDone = new Set(rows.filter((r) => r.n === 2 && r.consent).map((r) => String(r._id)));
+      } catch (err) {
+        console.error("admin identité (contacts de confiance) :", err?.name || "erreur");
+      }
+    }
     const checks = list.map((c) => ({
       _id: c._id,
       user: c.user ? {
         _id: c.user._id, firstName: c.user.firstName, lastName: c.user.lastName, role: c.user.role,
         commune: c.user.commune || "", city: c.user.city || "", hasPhoto: withPhoto.has(String(c.user._id)),
+        ...(c.user.role === "nanny" ? { trustContactsComplete: trustDone.has(String(c.user._id)) } : {}),
       } : null,
       docType: c.docType,
       docTypeLabel: DOC_TYPES[c.docType] || c.docType,
@@ -663,10 +681,40 @@ router.get("/contracts/:offerId", async (req, res) => {
     ]);
     await audit(req, "contract_viewed", { offerId: String(req.params.offerId) }, invoice._id);
     const t = contract?.termination;
+    // Contacts de confiance de la nounou (téléphones compris) et suivi des appels de la famille,
+    // notes comprises : trace ISD, lecture journalisée ci-dessus (contract_viewed).
+    let trustContacts = null;
+    const isNannyMission = (contract?.terms?.serviceType || provider?.role) === "nanny";
+    if (isNannyMission) {
+      // Lecture impossible : la vue du contrat reste disponible, la section est signalée indisponible.
+      const [nanny, checks] = await Promise.all([
+        trust.loadNanny(invoice.provider),
+        contract ? TrustCheck.find({ contractId: contract._id }).lean() : [],
+      ]).catch((err) => { console.error("admin contacts de confiance :", err?.name || "erreur"); return [undefined, undefined]; });
+      trustContacts = nanny === undefined ? { unavailable: true } : {
+        complete: trust.isComplete(nanny),
+        consentAt: nanny?.trustContactsConsentAt || null,
+        consentVersion: nanny?.trustContactsConsentVersion || null,
+        contacts: trust.ownView(nanny?.trustContacts),
+        allCalled: trust.allCalled(nanny, checks),
+        // Suivi d'un contact remplacé depuis (nom, numéro ou lien modifié, ou retiré) : conservé et
+        // marqué ; l'instantané figé à la première coche dit de qui il s'agissait (numéro masqué).
+        checks: checks.map((k) => {
+          const replaced = !(nanny?.trustContacts || []).some((c) => String(c._id) === String(k.contactId));
+          return {
+            contactId: k.contactId, calledAt: k.calledAt || null, firstCalledAt: k.firstCalledAt || null,
+            note: k.note || null, history: k.history || [], updatedAt: k.updatedAt,
+            snapshot: k.snapshot || null, replaced, ...(replaced ? { status: "Contact remplacé depuis" } : {}),
+          };
+        }),
+      };
+    }
     return res.json({
       invoice: { _id: invoice._id, reference: invoice.reference, amount: invoice.amount, status: invoice.status, paidAt: invoice.paidAt, guaranteeUntil: invoice.guaranteeUntil, guaranteeUsedAt: invoice.guaranteeUsedAt },
       contract: contract ? { ...contract, state: stateOf(contract), termination: t ? { ...t, reasonLabel: REASON_LABELS[t.reason] || "" } : null } : null,
-      family, provider,
+      family,
+      provider: provider && isNannyMission ? { ...provider, trustContactsComplete: !!trustContacts?.complete } : provider,
+      trustContacts,
       // Archives du calendrier de mission (jamais la fiche enfant).
       calendar: contract ? await calendarArchive(contract) : null,
     });

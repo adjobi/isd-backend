@@ -113,6 +113,7 @@ app.use("/api/public", publicRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/missions", require("./routes/missionRoutes"));
 app.use("/api/calendar", require("./routes/calendarRoutes"));
+app.use("/api/trust-contacts", require("./routes/trustContactRoutes"));
 
 // =====================
 // TEST ROUTES

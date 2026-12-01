@@ -309,6 +309,11 @@ describe("Révision 4 : remplacement, réservations, champs exemptés", () => {
   test("réservation : seul le prestataire répond à une demande en attente ; parties seulement pour démarrer / terminer", async () => {
     const booking = { _id: "b2", familyId: FAMILY_ID, providerId: PROVIDER_ID, status: "pending", saves: 0, async save() { this.saves += 1; } };
     mock.method(Booking, "findById", async () => booking);
+    // Nounou avec ses deux contacts de confiance (barrière testée dans test/trust-contacts.test.js).
+    mock.method(require("../services/trustContacts"), "loadNanny", async () => ({
+      role: "nanny", trustContactsConsentAt: new Date(),
+      trustContacts: [{ _id: "c1", firstName: "Aya", lastName: "Koné", phone: "+2250711111111", relation: "sibling" }, { _id: "c2", firstName: "Paul", lastName: "Traoré", phone: "+2250522222222", relation: "parent" }],
+    }));
     assert.equal((await asBooking("put", "/api/bookings/b2/action", OTHER, { status: "accepted" })).status, 403);
     assert.equal((await asBooking("put", "/api/bookings/b2/action", FAMILY, { status: "accepted" })).status, 403);
     assert.equal((await asBooking("put", "/api/bookings/b2/action", NANNY, { status: "completed" })).status, 400);

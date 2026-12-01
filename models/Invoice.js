@@ -33,7 +33,20 @@ const invoiceSchema = new mongoose.Schema(
       operator: { type: String, enum: ["wave", "orange", "mtn", "moov", null], default: null },
       transactionRef: { type: String, default: null },
       at: { type: Date, default: null },
+      // Capture de confirmation envoyée par la famille (PaymentProof), obligatoire depuis la v1 du
+      // paiement avec capture ; null pour les déclarations antérieures.
+      proofId: { type: mongoose.Schema.Types.ObjectId, ref: "PaymentProof", default: null },
     },
+    // Rapprochement automatique avec le registre des paiements reçus (services/paymentMatch.js).
+    // Défauts neutres : aucune migration des factures existantes.
+    review: {
+      state: { type: String, enum: ["waiting_receipt", "mismatch", null], default: null },
+      reasons: { type: [String], default: [] },
+      checkedAt: { type: Date, default: null },
+    },
+    autoValidated: { type: Boolean, default: false },
+    receivedPaymentId: { type: mongoose.Schema.Types.ObjectId, ref: "ReceivedPayment", default: null },
+    overpaidBy: { type: Number, default: 0 },
     declarationCount: { type: Number, default: 0 },
     verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     verifiedAt: { type: Date, default: null },

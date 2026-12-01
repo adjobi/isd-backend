@@ -55,4 +55,36 @@ function decryptIdentity(payload, checkId, field) {
 
 const isCurrentFormat = (payload) => typeof payload === "string" && payload.startsWith(`${VERSION}.`);
 
-module.exports = { encryptIdentity, decryptIdentity, isCurrentFormat, VERSION };
+// Variante binaire (captures de paiement : jusqu'à 8 Mo, sans passer par le base64).
+// Format : octet de version (1) | iv (12) | étiquette (16) | données. Même clé, même AAD "<id>:<champ>".
+const BYTES_VERSION = 1;
+function encryptBytes(buf, id, field) {
+  const key = getKey();
+  if (!key || !Buffer.isBuffer(buf)) return null;
+  const iv = crypto.randomBytes(IV_BYTES);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv, { authTagLength: TAG_BYTES });
+  cipher.setAAD(aad(id, field));
+  const data = Buffer.concat([cipher.update(buf), cipher.final()]);
+  return Buffer.concat([Buffer.from([BYTES_VERSION]), iv, cipher.getAuthTag(), data]);
+}
+// Buffer, ou Binary BSON (lecture .lean() depuis MongoDB).
+function toBuffer(v) {
+  if (Buffer.isBuffer(v)) return v;
+  if (v && v._bsontype === "Binary" && v.buffer) return Buffer.from(v.buffer.subarray(0, v.position ?? v.buffer.length));
+  return null;
+}
+function decryptBytes(payload, id, field) {
+  const key = getKey();
+  const buf = toBuffer(payload);
+  if (!key || !Buffer.isBuffer(buf) || buf.length < 1 + IV_BYTES + TAG_BYTES || buf[0] !== BYTES_VERSION) return null;
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, buf.subarray(1, 1 + IV_BYTES), { authTagLength: TAG_BYTES });
+    decipher.setAAD(aad(id, field));
+    decipher.setAuthTag(buf.subarray(1 + IV_BYTES, 1 + IV_BYTES + TAG_BYTES));
+    return Buffer.concat([decipher.update(buf.subarray(1 + IV_BYTES + TAG_BYTES)), decipher.final()]);
+  } catch {
+    return null;
+  }
+}
+
+module.exports = { encryptIdentity, decryptIdentity, isCurrentFormat, encryptBytes, decryptBytes, VERSION };

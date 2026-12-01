@@ -8,6 +8,8 @@ const isOid = (v) => v && typeof v === "object" && typeof v.toHexString === "fun
 function norm(v) {
   if (isOid(v)) return v.toHexString();
   if (v instanceof Date) return new Date(v.getTime());
+  if (Buffer.isBuffer(v)) return Buffer.from(v);
+  if (v && v._bsontype === "Binary") return Buffer.from(v.buffer.subarray(0, v.position ?? v.buffer.length));
   if (Array.isArray(v)) return v.map(norm);
   if (v && typeof v === "object") {
     const o = {};

@@ -359,6 +359,17 @@ async function tick(io, now = new Date(), { force = false } = {}) {
       } catch (err) {
         console.error("purge des contacts de confiance :", err?.name || "erreur", err?.code || "");
       }
+      // Captures de paiement (preuves famille, reçus ISD) : 7 / 90 jours. Base réelle seulement
+      // (les tests appellent services/paymentRetention.js directement).
+      if (mongoose.connection.readyState === 1) {
+        try {
+          stats.paymentImagesPurged = await require("../paymentRetention").purgePaymentImages(now);
+          // Factures verrouillées sur un paiement reçu mais jamais finalisées (arrêt, erreur) : reprise.
+          stats.paymentsResumed = await require("../paymentMatch").resumeLocked({ io });
+        } catch (err) {
+          console.error("purge des captures de paiement :", err?.name || "erreur", err?.code || "");
+        }
+      }
       lastPurge = now.getTime();
     }
   } finally {

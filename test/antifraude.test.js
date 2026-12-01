@@ -216,7 +216,7 @@ describe("Compte restreint", () => {
     restrictedFor({ banPending: true });
     mock.method(Invoice, "findOne", async () => null);
     mock.method(Offer, "findById", () => q(null));
-    for (const [method, url, body] of [["get", `/api/payments/${OFFER_ID}`], ["post", `/api/payments/${OFFER_ID}/declare`, { operator: "wave", transactionRef: "ABC12345" }]]) {
+    for (const [method, url, body] of [["get", `/api/payments/${OFFER_ID}`], ["post", `/api/payments/${OFFER_ID}/declare`, { operator: "wave", transactionRef: "ABC12345", proofId: "64b0000000000000000000a9" }]]) {
       const res = await as(method, url, FAMILY, body);
       assert.notEqual(res.body.code, "restricted", url);
       assert.equal(res.status, 404, url); // facture introuvable : la route a bien été atteinte

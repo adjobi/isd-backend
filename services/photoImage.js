@@ -4,6 +4,7 @@
 const jpeg = require("jpeg-js");
 const { PNG } = require("pngjs");
 const jsQR = require("jsqr");
+const zlib = require("zlib");
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SOF = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
@@ -31,11 +32,45 @@ function readDimensions(buf) {
   return null;
 }
 
-function decode(buf) {
-  if (buf[0] === 0xff && buf[1] === 0xd8) {
+// Décodage borné (photos de profil et captures de paiement) : dimensions lues dans l'en-tête et
+// contrôlées AVANT d'allouer quoi que ce soit ; PNG entrelacé (que pngjs décompresse sans limite) :
+// données IDAT d'abord décompressées avec un plafond (maxOutputLength) — une « bombe » est refusée.
+const MAX_DECODE_PIXELS = 12 * 1000 * 1000;
+const PNG_INTERLACE_OFFSET = 28; // IHDR : largeur(4) hauteur(4) profondeur couleur compression filtre ENTRELACEMENT
+
+function pngInterlaced(buf) {
+  return buf.length > PNG_INTERLACE_OFFSET && buf.subarray(0, 8).equals(PNG_SIGNATURE) && buf[PNG_INTERLACE_OFFSET] !== 0;
+}
+
+// Taille maximale légitime des données décompressées : 8 octets par pixel (RGBA 16 bits) + octets de
+// filtre de chaque ligne des 7 passes Adam7.
+function checkInterlacedPng(buf, width, height) {
+  const chunks = [];
+  let i = 8;
+  while (i + 12 <= buf.length) {
+    const len = buf.readUInt32BE(i);
+    const type = buf.toString("latin1", i + 4, i + 8);
+    if (type === "IDAT") chunks.push(buf.subarray(i + 8, Math.min(buf.length, i + 8 + len)));
+    if (type === "IEND") break;
+    i += 12 + len;
+  }
+  const limit = width * height * 8 + 7 * (height + 1) + 1024;
+  try {
+    zlib.inflateSync(Buffer.concat(chunks), { maxOutputLength: limit });
+  } catch (err) {
+    throw new Error(err?.code === "ERR_BUFFER_TOO_LARGE" || err instanceof RangeError ? "PNG : données décompressées trop volumineuses" : "PNG illisible");
+  }
+}
+
+function decode(buf, { maxPixels = MAX_DECODE_PIXELS } = {}) {
+  const dims = readDimensions(buf);
+  if (!dims || !dims.width || !dims.height) throw new Error("en-tête illisible");
+  if (dims.width * dims.height > maxPixels) throw new Error("image trop grande");
+  if (dims.type === "jpeg") {
     const img = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: 20, maxMemoryUsageInMB: 128 });
     return { width: img.width, height: img.height, data: img.data };
   }
+  if (pngInterlaced(buf)) checkInterlacedPng(buf, dims.width, dims.height);
   const png = PNG.sync.read(buf);
   return { width: png.width, height: png.height, data: png.data };
 }
@@ -77,4 +112,4 @@ function prepare(buf, { qrSide = 1200, ocrSide = 1600 } = {}) {
   return { qr, png: qr ? null : encodePng(ocr) };
 }
 
-module.exports = { readDimensions, decode, shrink, findQr, encodePng, prepare };
+module.exports = { readDimensions, pngInterlaced, MAX_DECODE_PIXELS, decode, shrink, findQr, encodePng, prepare };

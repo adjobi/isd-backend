@@ -42,6 +42,9 @@ const STATUSES = ["submitted", "pending", "paid", "rejected", "waived"];
 
 router.use(auth, adminOnly);
 
+// Paiements Mobile Money reçus : reçus ISD, registre, rapprochement (routes/adminPaymentRoutes.js).
+router.use("/payments", require("./adminPaymentRoutes"));
+
 // Tableau de bord : audience, inscriptions, rétention, mises en relation, paiements, qualité.
 router.get("/stats", async (req, res) => {
   try {
@@ -109,7 +112,7 @@ router.get("/payments", async (req, res) => {
         User.findById(inv.provider).select("firstName lastName phone role").lean(),
         Offer.findById(inv.offerId).select("description serviceType city").lean(),
       ]);
-      return { ...inv, family, provider, offer, selfInvolved: selfInvolved(inv, req.user.id) };
+      return { ...inv, autoValidated: !!inv.autoValidated, overpaidBy: inv.overpaidBy || 0, family, provider, offer, selfInvolved: selfInvolved(inv, req.user.id) };
     }));
     return res.json({ status, counts, invoices: list });
   } catch (err) {
@@ -123,9 +126,15 @@ router.post("/payments/:invoiceId/confirm", async (req, res) => {
     if (!invoice) return res.status(404).json({ message: "Facture introuvable" });
     if (selfInvolved(invoice, req.user.id)) return res.status(403).json({ message: "Vous ne pouvez pas valider une facture qui vous concerne." });
     if (invoice.status !== "submitted") return res.status(409).json({ message: "Cette facture n'est pas en attente de vérification." });
-    await payment.markPaid(invoice, { method: "manual", by: req.user.id, io: req.app.get("io") });
-    await audit(req, "payment_confirmed", { reference: invoice.reference, amount: invoice.amount }, invoice._id);
-    return res.json({ message: "Paiement confirmé", status: invoice.status });
+    // Bascule atomique (jamais en même temps qu'une validation automatique ou un refus) ; l'entrée
+    // du registre de même identifiant est rattachée si elle est libre, sinon avertissement.
+    const r = await require("../services/paymentMatch").confirmManual(invoice._id, { by: req.user.id, io: req.app.get("io") });
+    if (!r.ok) return res.status(409).json({ message: "La facture vient d'être traitée ou modifiée. Rechargez." });
+    await audit(req, "payment_confirmed", {
+      reference: invoice.reference, amount: invoice.amount,
+      receivedPaymentId: r.receivedPaymentId ? String(r.receivedPaymentId) : null, warnings: r.warnings.map((w) => w.code),
+    }, invoice._id);
+    return res.json({ message: "Paiement confirmé", status: "paid", warnings: r.warnings });
   } catch (err) {
     if (err?.name === "VersionError") return res.status(409).json({ message: "La facture vient d'être modifiée. Rechargez." });
     return serverError(res, err);
@@ -141,14 +150,18 @@ router.post("/payments/:invoiceId/reject", async (req, res) => {
     if (!invoice) return res.status(404).json({ message: "Facture introuvable" });
     if (selfInvolved(invoice, req.user.id)) return res.status(403).json({ message: "Vous ne pouvez pas traiter une facture qui vous concerne." });
     if (invoice.status !== "submitted") return res.status(409).json({ message: "Cette facture n'est pas en attente de vérification." });
-    invoice.status = "rejected";
-    invoice.rejectReason = reason;
-    invoice.verifiedBy = req.user.id;
-    invoice.verifiedAt = new Date();
-    await invoice.save();
+    // Déjà rapprochée d'un paiement reçu (validation automatique en cours) : on ne refuse plus.
+    if (invoice.receivedPaymentId) return res.status(409).json({ message: "Ce paiement correspond à un paiement reçu par ISD : validez-le." });
+    // Refus atomique : seulement si la facture est toujours en vérification et non rapprochée.
+    const rejected = await Invoice.findOneAndUpdate(
+      { _id: invoice._id, status: "submitted", receivedPaymentId: null },
+      { $set: { status: "rejected", rejectReason: reason, verifiedBy: req.user.id, verifiedAt: new Date() } },
+      { new: true },
+    ).lean();
+    if (!rejected) return res.status(409).json({ message: "La facture vient d'être traitée ou modifiée. Rechargez." });
     await audit(req, "payment_rejected", { reference: invoice.reference, reason }, invoice._id);
     await chat.notify(invoice.family, "Paiement non confirmé", `Motif : ${reason}. Vérifiez votre transaction et déclarez-la à nouveau.`, invoice.offerId);
-    return res.json({ message: "Déclaration refusée", status: invoice.status });
+    return res.json({ message: "Déclaration refusée", status: "rejected" });
   } catch (err) {
     if (err?.name === "VersionError") return res.status(409).json({ message: "La facture vient d'être modifiée. Rechargez." });
     return serverError(res, err);

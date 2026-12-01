@@ -4,8 +4,9 @@ const mongoose = require("mongoose");
 // d'un paiement, changement des tarifs. Jamais modifié ni supprimé par l'application.
 const adminLogSchema = new mongoose.Schema(
   {
-    admin: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    action: { type: String, enum: ["payment_confirmed", "payment_rejected", "pricing_updated", "report_handled", "review_hidden", "review_shown", "2fa_enabled", "2fa_disabled", "2fa_recovery_codes", "support_replied", "identity_viewed", "identity_approved", "identity_rejected", "user_banned", "restriction_lifted", "user_unbanned", "photo_approved", "photo_rejected", "contract_viewed"], required: true },
+    // Absent seulement pour une action du système (validation automatique d'un paiement).
+    admin: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null, required: function required() { return this.action !== "payment_auto_validated"; } },
+    action: { type: String, enum: ["payment_confirmed", "payment_rejected", "pricing_updated", "report_handled", "review_hidden", "review_shown", "2fa_enabled", "2fa_disabled", "2fa_recovery_codes", "support_replied", "identity_viewed", "identity_approved", "identity_rejected", "user_banned", "restriction_lifted", "user_unbanned", "photo_approved", "photo_rejected", "contract_viewed", "payment_auto_validated", "receipt_uploaded", "received_payment_created", "received_payment_updated", "received_payment_deleted", "payment_proof_viewed", "payment_receipt_viewed"], required: true },
     invoice: { type: mongoose.Schema.Types.ObjectId, ref: "Invoice", default: null },
     details: { type: mongoose.Schema.Types.Mixed, default: {} },
     ip: { type: String, default: "" },

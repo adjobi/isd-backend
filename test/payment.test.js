@@ -11,6 +11,9 @@ const Notification = require("../models/Notification");
 const { ChatSession, ChatMessage } = require("../models/Chat");
 const { computeFee, validatePricing, DEFAULT_PRICING } = require("../services/pricing");
 const payment = require("../services/payment");
+const paymentMatch = require("../services/paymentMatch");
+const PaymentProof = require("../models/PaymentProof");
+const ReceivedPayment = require("../models/ReceivedPayment");
 const { tokenFor, buildApp } = require("./helpers");
 
 const app = buildApp();
@@ -20,6 +23,13 @@ const ADMIN_ID = "64b0000000000000000000e1";
 const OUTSIDER_ID = "64b0000000000000000000d1";
 const OFFER_ID = "64b0000000000000000000b1";
 const INVOICE_ID = "64b0000000000000000000f1";
+const PROOF_ID = "64b0000000000000000000a9";
+// Capture de la famille (obligatoire) et rapprochement neutre (testés dans payment-auto.test.js).
+const proofOk = () => {
+  mock.method(PaymentProof, "findOne", () => q({ _id: PROOF_ID }));
+  mock.method(PaymentProof, "updateOne", async () => ({ modifiedCount: 1 }));
+  mock.method(paymentMatch, "reconcileInvoice", async () => ({ autoValidated: false }));
+};
 const FAMILY = tokenFor(FAMILY_ID, "family");
 const NANNY = tokenFor(PROVIDER_ID, "nanny");
 const ADMIN = tokenFor(ADMIN_ID, "family");
@@ -102,30 +112,37 @@ describe("Facture et paiement manuel", () => {
 
   test("déclaration : réservée à la famille, champs validés", async () => {
     mock.method(Invoice, "findOne", async () => fakeInvoice());
-    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, NANNY, { operator: "wave", transactionRef: "ABC123" })).status, 403);
+    proofOk();
+    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, NANNY, { operator: "wave", transactionRef: "ABC123", proofId: PROOF_ID })).status, 403);
     const bad = await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "paypal", transactionRef: "x" });
     assert.equal(bad.status, 400);
-    assert.ok(bad.body.errors.operator && bad.body.errors.transactionRef);
+    assert.ok(bad.body.errors.operator && bad.body.errors.transactionRef && bad.body.errors.proof);
   });
 
   test("déclaration valide : en vérification, administrateurs prévenus ; pas de double déclaration", async () => {
     const invoice = fakeInvoice();
     mock.method(Invoice, "findOne", async (f) => (f._id ? null : invoice));
+    mock.method(Invoice, "findById", () => q(null));
+    proofOk();
     mock.method(User, "find", () => q([{ _id: ADMIN_ID }]));
     const notifs = mock.method(Notification, "create", async () => ({}));
-    const res = await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "wave", transactionRef: " tx-98ab12 " });
+    const res = await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "wave", transactionRef: " tx-98ab12 ", proofId: PROOF_ID });
     assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.autoValidated, false);
     assert.equal(invoice.status, "submitted");
     assert.equal(invoice.declaration.transactionRef, "TX-98AB12");
+    assert.equal(String(invoice.declaration.proofId), PROOF_ID);
     assert.equal(String(notifs.mock.calls[0].arguments[0].userId), ADMIN_ID);
-    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "wave", transactionRef: "TX2" + "000" })).status, 409);
+    assert.equal(notifs.mock.calls[0].arguments[0].title, "Paiement déclaré : chargez le reçu ISD correspondant");
+    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "wave", transactionRef: "TX2" + "000", proofId: PROOF_ID })).status, 409);
   });
 
   test("identifiant de transaction déjà utilisé (409), trop de déclarations (429)", async () => {
+    proofOk();
     mock.method(Invoice, "findOne", async (f) => (f._id ? { _id: "autre" } : fakeInvoice()));
-    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "orange", transactionRef: "OM12345" })).status, 409);
+    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "orange", transactionRef: "OM12345", proofId: PROOF_ID })).status, 409);
     mock.method(Invoice, "findOne", async () => fakeInvoice({ status: "rejected", declarationCount: 5 }));
-    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "orange", transactionRef: "OM12345" })).status, 429);
+    assert.equal((await as("post", `/api/payments/${OFFER_ID}/declare`, FAMILY, { operator: "orange", transactionRef: "OM12345", proofId: PROOF_ID })).status, 429);
   });
 
   test("coordonnées et contrat refusés avant paiement (403)", async () => {
@@ -175,11 +192,17 @@ describe("Validation par un administrateur", () => {
   test("confirmer : facture réglée, contrat créé, chat débloqué, parties prévenues", async () => {
     const logs = mock.method(AdminLog, "create", async (d) => d);
     users();
-    const invoice = fakeInvoice({ status: "submitted" });
-    mock.method(Invoice, "findById", async () => invoice);
+    const invoice = fakeInvoice({ status: "submitted", declaration: { operator: "wave", transactionRef: "TX123456" } });
+    mock.method(Invoice, "findById", () => q(invoice));
+    // Bascule atomique « submitted → paid » (conditionnelle) puis markPaid inchangé.
+    const gate = mock.method(Invoice, "findOneAndUpdate", () => q(invoice.status === "submitted" ? { _id: INVOICE_ID } : null));
+    mock.method(ReceivedPayment, "findOne", () => q(null));
     const { contract, session, notifs } = paidEffects();
     const res = await as("post", `/api/admin/payments/${INVOICE_ID}/confirm`, ADMIN);
     assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(gate.mock.calls[0].arguments[0].status, "submitted");
+    assert.equal(gate.mock.calls[0].arguments[1].$set.status, "paid");
+    assert.deepEqual(res.body.warnings.map((w) => w.code), ["no_received_payment"]);
     assert.equal(invoice.status, "paid");
     assert.equal(String(invoice.verifiedBy), ADMIN_ID);
     assert.ok(invoice.guaranteeUntil > invoice.startDate);
@@ -204,11 +227,18 @@ describe("Validation par un administrateur", () => {
     users();
     const invoice = fakeInvoice({ status: "submitted" });
     mock.method(Invoice, "findById", async () => invoice);
+    const update = mock.method(Invoice, "findOneAndUpdate", () => q({ _id: INVOICE_ID, status: "rejected" }));
     const notifs = mock.method(Notification, "create", async () => ({}));
     assert.equal((await as("post", `/api/admin/payments/${INVOICE_ID}/reject`, ADMIN, { reason: "" })).status, 400);
     const res = await as("post", `/api/admin/payments/${INVOICE_ID}/reject`, ADMIN, { reason: "Transaction introuvable sur le compte Wave" });
     assert.equal(res.status, 200);
-    assert.equal(invoice.status, "rejected");
+    assert.equal(res.body.status, "rejected");
+    // Refus conditionnel : toujours en vérification et non rapprochée
+    assert.deepEqual(update.mock.calls[0].arguments[0], { _id: INVOICE_ID, status: "submitted", receivedPaymentId: null });
+    assert.equal(update.mock.calls[0].arguments[1].$set.status, "rejected");
+    // Bascule perdue (déjà traitée entre-temps) : 409
+    mock.method(Invoice, "findOneAndUpdate", () => q(null));
+    assert.equal((await as("post", `/api/admin/payments/${INVOICE_ID}/reject`, ADMIN, { reason: "Transaction introuvable sur le compte Wave" })).status, 409);
     assert.equal(String(notifs.mock.calls[0].arguments[0].userId), FAMILY_ID);
     assert.equal(logs.mock.calls[0].arguments[0].action, "payment_rejected");
     assert.equal(logs.mock.calls[0].arguments[0].details.reason, "Transaction introuvable sur le compte Wave");
@@ -246,11 +276,17 @@ describe("Paiement automatique CinetPay (notification)", () => {
   test("paiement confirmé par CinetPay : facture réglée", async () => {
     const invoice = fakeInvoice({ gateway: { transactionId: "ISD-ABC234-X" } });
     mock.method(Invoice, "findOne", async () => invoice);
+    mock.method(Invoice, "findById", () => q(invoice));
+    const gatewayUpdate = mock.method(Invoice, "updateOne", async () => ({ modifiedCount: 1 }));
+    // Bascule atomique : depuis tout statut non payé (comportement du webhook inchangé)
+    const gate = mock.method(Invoice, "findOneAndUpdate", () => q(invoice.status !== "paid" ? { _id: INVOICE_ID } : null));
     paidEffects();
     const fetch = mock.method(global, "fetch", async () => ({ json: async () => ({ code: "00", data: { status: "ACCEPTED", amount: "12000", currency: "XOF" } }) }));
     const res = await notify({ cpm_trans_id: "ISD-ABC234-X", cpm_site_id: "123" });
     assert.equal(res.status, 200);
     assert.equal(invoice.status, "paid");
+    assert.deepEqual(gate.mock.calls[0].arguments[0].status, { $ne: "paid" });
+    assert.equal(gatewayUpdate.mock.calls[0].arguments[1].$set["gateway.status"], "ACCEPTED");
     assert.equal(invoice.method, "cinetpay");
     assert.ok(fetch.mock.calls[0].arguments[0].endsWith("/payment/check"));
   });

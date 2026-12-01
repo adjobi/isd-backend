@@ -22,9 +22,19 @@ const { screenField, newContactReport, CONTACT_MESSAGE } = require("../validator
 const sanctions = require("../services/sanctions");
 const trust = require("../services/trustContacts");
 const TrustCheck = require("../models/TrustCheck");
+const PaymentProof = require("../models/PaymentProof");
+const paymentOcr = require("../services/paymentOcr");
+const paymentMatch = require("../services/paymentMatch");
+const { analyzeFamilyProof, normalizeRef } = require("../services/paymentParsers");
+const { encryptBytes, decryptBytes } = require("../utils/identityCrypto");
+const imageUpload = require("../middleware/imageUpload");
+const rateLimit = require("../middleware/rateLimit");
 
 const OPERATORS = ["wave", "orange", "mtn", "moov"];
 const MAX_DECLARATIONS = 5;
+const PROOF_REQUIRED = "Ajoutez la capture de confirmation de votre paiement.";
+const MAX_PENDING_PROOFS = 5;
+const PROOF_NOT_FOUND = "Capture introuvable pour cette facture : ajoutez-la à nouveau.";
 const CONTACT_FIELDS = "firstName lastName phone email city commune role";
 const MISSION_ENDED = { code: "mission_ended", message: "Mission terminée : les coordonnées ne sont plus accessibles." };
 
@@ -59,6 +69,14 @@ async function loadInvoice(req, res) {
   return { invoice, role };
 }
 
+// État du paiement vu par la famille : jamais le détail du registre ISD ni les raisons du rapprochement.
+const FAMILY_REVIEW = {
+  submitted: { state: "verifying", message: "Vérification en cours : vous serez prévenu(e) dès que votre paiement est confirmé." },
+  paid: { state: "paid", message: "Paiement confirmé. Les coordonnées sont disponibles dans « Mission »." },
+  rejected: { state: "rejected", message: "Paiement non confirmé : vérifiez votre transaction et déclarez-la à nouveau." },
+};
+const familyReview = (o) => (FAMILY_REVIEW[o.status] ? { ...FAMILY_REVIEW[o.status] } : null);
+
 function serializeInvoice(invoice, role) {
   const o = typeof invoice.toObject === "function" ? invoice.toObject() : { ...invoice };
   const out = {
@@ -69,16 +87,30 @@ function serializeInvoice(invoice, role) {
   };
   if (role === "family") {
     out.declaration = o.declaration;
+    out.review = familyReview(o);
     out.rejectReason = o.rejectReason;
     out.declarationsLeft = Math.max(0, MAX_DECLARATIONS - (o.declarationCount || 0));
   }
   return out;
 }
 
-const paymentInfo = () => ({
+// « 3 000 F » (espaces ordinaires).
+const francs = (n) => `${String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, " ")} F`;
+
+// Procédure affichée à la famille (5 étapes).
+const paymentSteps = (invoice) => [
+  "Ouvrez votre application Mobile Money (Wave, Orange Money, MTN MoMo ou Moov Money).",
+  `Envoyez exactement ${invoice ? francs(invoice.amount) : "le montant de la facture"} au numéro ISD.`,
+  "Faites une capture de l'écran de confirmation (ou gardez le SMS reçu).",
+  "Ajoutez la capture ici.",
+  "Vérifiez l'identifiant de transaction et l'opérateur, puis Envoyer.",
+];
+
+const paymentInfo = (invoice = null) => ({
   number: process.env.ISD_MOBILE_MONEY_NUMBER || null,
   operators: OPERATORS,
   automatic: cinetpay.isConfigured(),
+  steps: paymentSteps(invoice),
 });
 
 // ================================
@@ -136,7 +168,9 @@ router.post("/cinetpay/notify", express.urlencoded({ extended: false, limit: "20
     const check = await cinetpay.checkPayment(transactionId);
     invoice.gateway.status = check.status;
     if (check.accepted && check.currency === "XOF" && check.amount >= invoice.amount) {
-      await payment.markPaid(invoice, { method: "cinetpay", io: req.app.get("io") });
+      // Même bascule atomique que les autres validations (jamais deux fois markPaid).
+      await Invoice.updateOne({ _id: invoice._id }, { $set: { "gateway.status": check.status } });
+      await paymentMatch.settle(invoice._id, { method: "cinetpay", io: req.app.get("io"), anyUnpaid: true });
     } else {
       await invoice.save();
     }
@@ -154,7 +188,7 @@ router.get("/:offerId", auth, async (req, res) => {
   try {
     const { invoice, role } = await loadInvoice(req, res);
     if (!invoice) return undefined;
-    return res.json({ invoice: serializeInvoice(invoice, role), role, payment: paymentInfo() });
+    return res.json({ invoice: serializeInvoice(invoice, role), role, payment: paymentInfo(invoice) });
   } catch (err) {
     return serverError(res, err);
   }
@@ -163,15 +197,24 @@ router.get("/:offerId", auth, async (req, res) => {
 // ================================
 // PAIEMENT MANUEL : la famille déclare son paiement Mobile Money
 // ================================
-router.post("/:offerId/declare", auth, async (req, res) => {
+// Toutes les tentatives comptent (y compris refus pour doublon) : 10 par heure et par compte.
+const declareLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: 10, key: (req) => (req.user?.id ? `declare:${req.user.id}` : null),
+  message: "Trop de tentatives de déclaration. Réessayez dans une heure.",
+});
+
+router.post("/:offerId/declare", auth, declareLimiter, async (req, res) => {
   try {
     const operator = req.body?.operator;
     // Exempté de la modération (décision ISD) : l'identifiant de transaction n'est vu que par l'équipe ISD.
-    const ref = typeof req.body?.transactionRef === "string" ? req.body.transactionRef.trim().toUpperCase() : "";
+    // Même normalisation que le registre : majuscules, sans aucun espace.
+    const ref = typeof req.body?.transactionRef === "string" ? normalizeRef(req.body.transactionRef) : "";
     const errors = {};
     if (!OPERATORS.includes(operator)) errors.operator = "Choisissez l'opérateur utilisé";
     if (!/^[A-Z0-9.\-_]{4,40}$/.test(ref)) errors.transactionRef = "Identifiant de transaction invalide (lettres et chiffres, 4 à 40 caractères)";
-    if (Object.keys(errors).length) return res.status(400).json({ message: "Vérifiez les informations saisies", errors });
+    const proofId = req.body?.proofId;
+    if (typeof proofId !== "string" || !mongoose.Types.ObjectId.isValid(proofId)) errors.proof = PROOF_REQUIRED;
+    if (Object.keys(errors).length) return res.status(400).json({ message: errors.proof && Object.keys(errors).length === 1 ? PROOF_REQUIRED : "Vérifiez les informations saisies", errors });
 
     const { invoice, role } = await loadInvoice(req, res);
     if (!invoice) return undefined;
@@ -182,27 +225,137 @@ router.post("/:offerId/declare", auth, async (req, res) => {
     if ((invoice.declarationCount || 0) >= MAX_DECLARATIONS) {
       return res.status(429).json({ message: "Trop de déclarations. Contactez le support ISD." });
     }
-    const duplicate = await Invoice.findOne({ _id: { $ne: invoice._id }, "declaration.transactionRef": ref, status: { $in: ["submitted", "paid"] } });
+    // Jamais deux rattachements : une facture déjà liée à un paiement reçu n'est pas redéclarée.
+    if (invoice.receivedPaymentId) return res.status(409).json({ message: "Paiement déjà rattaché : vérification en cours." });
+    // La capture doit appartenir à CETTE facture et à cette famille (et ne pas être supprimée).
+    const proof = await PaymentProof.findOne({ _id: proofId, invoiceId: invoice._id, family: req.user.id, hasFile: true }).select("_id").lean();
+    if (!proof) return res.status(400).json({ message: PROOF_NOT_FOUND, errors: { proof: PROOF_NOT_FOUND } });
+    // Identifiant déjà rattaché à une facture payée (ou en cours de bascule) : 409. Déclaré par une
+    // autre facture encore en vérification : accepté, les deux passent en revue (ref_conflict) —
+    // une famille ne peut pas bloquer une autre en déclarant son identifiant en premier.
+    const duplicate = await Invoice.findOne({
+      _id: { $ne: invoice._id }, "declaration.transactionRef": ref,
+      $or: [{ status: "paid" }, { status: "submitted", receivedPaymentId: { $ne: null } }],
+    });
     if (duplicate) return res.status(409).json({ message: "Cet identifiant de transaction a déjà été utilisé.", errors: { transactionRef: "Déjà utilisé" } });
 
-    invoice.declaration = { operator, transactionRef: ref, at: new Date() };
+    const now = new Date();
+    invoice.declaration = { operator, transactionRef: ref, at: now, proofId: proof._id };
     invoice.declarationCount = (invoice.declarationCount || 0) + 1;
     invoice.status = "submitted";
     invoice.method = "manual";
     invoice.rejectReason = null;
+    invoice.review = { state: null, reasons: [], checkedAt: null };
+    invoice.autoValidated = false;
+    invoice.overpaidBy = 0;
+    invoice.receivedPaymentId = null;
     await invoice.save();
+    await PaymentProof.updateOne({ _id: proof._id }, { $set: { declaredAt: now, deleteAfter: null } });
 
-    const admins = await User.find({ isAdmin: true }).select("_id").lean();
-    for (const a of admins) {
-      try {
-        await Notification.create({ userId: a._id, title: "Paiement à vérifier", message: `${payment.formatFCFA(invoice.amount)} · ${invoice.reference} · ${operator.toUpperCase()} ${ref}`, type: "system_alert", metadata: { offerId: invoice.offerId } });
-      } catch (err) {
-        console.error("notification admin", err);
-      }
+    // Rapprochement immédiat avec le registre (un échec laisse la facture en vérification).
+    let result = { autoValidated: false };
+    try {
+      result = await paymentMatch.reconcileInvoice(invoice._id, { io: req.app.get("io") });
+      if (!result.autoValidated) await paymentMatch.reconcileRefPeers(invoice._id, ref, { io: req.app.get("io") });
+    } catch (err) {
+      console.error("rapprochement paiement :", err?.name || "erreur", err?.code || "");
     }
-    return res.json({ message: "Paiement déclaré. Vérification par l'équipe ISD en cours.", invoice: serializeInvoice(invoice, role) });
+    if (!result.autoValidated) {
+      await paymentMatch.notifyAdmins("Paiement déclaré : chargez le reçu ISD correspondant",
+        `${payment.formatFCFA(invoice.amount)} · ${invoice.reference} · ${operator.toUpperCase()} ${ref}`, { offerId: invoice.offerId });
+    }
+    const fresh = (await Invoice.findById(invoice._id).lean().catch(() => null)) || invoice;
+    return res.json({
+      message: result.autoValidated ? "Paiement confirmé, merci !" : "Paiement déclaré. Vérification en cours.",
+      invoice: serializeInvoice(fresh, role),
+      autoValidated: !!result.autoValidated,
+    });
   } catch (err) {
     if (err?.name === "VersionError") return res.status(409).json({ message: "La facture vient d'être modifiée. Réessayez." });
+    return serverError(res, err);
+  }
+});
+
+// ================================
+// CAPTURE DE CONFIRMATION (famille) : lue par l'OCR local pour pré-remplir et prévenir les erreurs.
+// Elle ne valide jamais seule un paiement (seul le registre ISD fait foi).
+// ================================
+const proofLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: 10, key: (req) => (req.user?.id ? `proof:${req.user.id}` : null),
+  message: "Trop de captures envoyées. Réessayez dans une heure.",
+});
+const PROOF_WARNINGS = {
+  recipient_mismatch: () => "Le destinataire sur la capture ne semble pas être le numéro ISD. Vérifiez avant d'envoyer.",
+  amount_too_low: (read, due) => `Le montant lu (${francs(read)}) est inférieur au montant dû (${francs(due)}).`,
+  unreadable: () => "Nous n'avons pas pu lire la capture. Saisissez l'identifiant vous-même.",
+};
+
+router.post("/:offerId/proof", auth, proofLimiter, imageUpload, async (req, res) => {
+  try {
+    const { invoice, role } = await loadInvoice(req, res);
+    if (!invoice) return undefined;
+    if (role !== "family") return res.status(403).json({ message: "Seule la famille règle la facture ISD." });
+    if (!["pending", "rejected"].includes(invoice.status)) {
+      return res.status(409).json({ message: invoice.status === "submitted" ? "Paiement déjà déclaré : vérification en cours." : "Cette facture est déjà réglée." });
+    }
+    const result = await paymentOcr.analyze(req.upload.buf);
+    if (result.error) return res.status(400).json({ message: result.error, errors: { image: result.error } });
+    if (result.busy) return res.status(503).json({ message: "Lecture des captures très demandée : réessayez dans un instant." });
+
+    const _id = new mongoose.Types.ObjectId();
+    const file = encryptBytes(result.stored.buf, _id, "payment_proof");
+    if (!file) return res.status(503).json({ message: "Envoi de capture indisponible pour le moment. Réessayez plus tard." });
+
+    // Seuls les champs extraits sont gardés ; le texte lu est oublié ici.
+    let read = { transactionRef: null, amount: null, operator: null, recipientMatch: null, found: false };
+    const rawLen = result.ocr.text.length;
+    if (result.ocr.status === "done") read = analyzeFamilyProof(result.ocr.text, { isdNumber: process.env.ISD_MOBILE_MONEY_NUMBER });
+    result.ocr.text = null;
+    const now = new Date();
+    const ocr = {
+      status: result.ocr.status, transactionRef: read.transactionRef, amount: read.amount,
+      recipientMatch: read.recipientMatch, operator: read.operator, at: now, rawLen,
+    };
+    await PaymentProof.create({
+      _id, invoiceId: invoice._id, offerId: invoice.offerId, family: req.user.id, file, hasFile: true,
+      mime: result.stored.mime, size: result.stored.buf.length, sha256: result.sha256, normSha256: result.normSha256, ocr,
+      deleteAfter: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+    });
+    // Au plus MAX_PENDING_PROOFS captures non déclarées par facture : les plus anciennes sont supprimées.
+    const pendingProofs = await PaymentProof.find({ invoiceId: invoice._id, declaredAt: null, hasFile: true }).select("_id createdAt").sort({ createdAt: -1 }).lean();
+    for (const old of pendingProofs.filter((p) => String(p._id) !== String(_id)).slice(MAX_PENDING_PROOFS - 1)) {
+      await PaymentProof.updateOne({ _id: old._id, declaredAt: null }, { $set: { hasFile: false, purgedAt: now }, $unset: { file: 1 } });
+    }
+
+    const warnings = [];
+    if (ocr.recipientMatch === false) warnings.push({ code: "recipient_mismatch", message: PROOF_WARNINGS.recipient_mismatch() });
+    if (ocr.amount != null && ocr.amount < invoice.amount) warnings.push({ code: "amount_too_low", message: PROOF_WARNINGS.amount_too_low(ocr.amount, invoice.amount) });
+    if (ocr.status !== "done" || !ocr.transactionRef) warnings.push({ code: "unreadable", message: PROOF_WARNINGS.unreadable() });
+    return res.status(201).json({
+      proofId: _id,
+      ocr: { status: ocr.status, transactionRef: ocr.transactionRef, amount: ocr.amount, operator: ocr.operator, recipientMatch: ocr.recipientMatch, warnings },
+    });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+router.param("proofId", (req, res, next, id) => {
+  if (!mongoose.Types.ObjectId.isValid(id)) return res.status(400).json({ message: "Identifiant invalide" });
+  return next();
+});
+
+// La famille revoit SA capture (jamais d'URL publique ; image en data URL, non mise en cache).
+router.get("/:offerId/proof/:proofId/image", auth, async (req, res) => {
+  try {
+    const proof = await PaymentProof.findOne({ _id: req.params.proofId, offerId: req.params.offerId, family: req.user.id }).select("+file").lean();
+    if (!proof) return res.status(404).json({ message: "Capture introuvable" });
+    if (!proof.hasFile || !proof.file) return res.status(410).json({ message: "Capture supprimée (conservation limitée)." });
+    const buf = decryptBytes(proof.file, proof._id, "payment_proof");
+    if (!buf) return res.status(503).json({ message: "Capture illisible pour le moment." });
+    res.set("Cache-Control", "no-store");
+    return res.json({ image: `data:${proof.mime};base64,${buf.toString("base64")}`, mime: proof.mime });
+  } catch (err) {
     return serverError(res, err);
   }
 });
@@ -680,3 +833,5 @@ router.post("/:offerId/replacement", auth, async (req, res) => {
 
 module.exports = router;
 module.exports.trustCheckLimiter = trustCheckLimiter;
+module.exports.proofLimiter = proofLimiter;
+module.exports.declareLimiter = declareLimiter;

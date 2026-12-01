@@ -149,4 +149,6 @@ async function scan(buf) {
   }
 }
 
-module.exports = { scan, detectText, shutdown, warmUp, TIMEOUT_MS, MAX_CONCURRENT, MAX_PIXELS };
+// recognize / withTimeout : réutilisés pour les captures de paiement (services/paymentOcr.js),
+// même worker tesseract local et même file d'attente.
+module.exports = { scan, detectText, shutdown, warmUp, recognize, withTimeout, TIMEOUT_MS, MAX_CONCURRENT, MAX_PIXELS };

@@ -17,6 +17,7 @@ const { encrypt } = require("../utils/crypto");
 const chat = require("../services/chat");
 const payment = require("../services/payment");
 const apps = require("../services/applications");
+const assistant = require("../services/assistant");
 
 const MESSAGE_MAX = 1000;
 const MAX_WARNINGS = 3;
@@ -152,9 +153,11 @@ async function notifyRecipient(io, session, senderRole, preview) {
 const LOCKED_TEXT = "Message retiré : la mission est terminée, les coordonnées ne sont plus accessibles.";
 function lockedMessage(m) {
   if (!m || m.type !== "text" || !m.message) return m;
-  if (!containsChatContact(m.message)) return m;
+  const question = m.meta?.kind === assistant.KIND.question;
+  const screen = (t) => (question ? assistant.screenText(t) : t);
+  if (!containsChatContact(screen(m.message))) return m;
   const shown = maskForDisplay(m.message);
-  return { ...m, message: shown && !containsChatContact(shown) ? shown : LOCKED_TEXT };
+  return { ...m, message: shown && !containsChatContact(screen(shown)) ? shown : LOCKED_TEXT };
 }
 
 function offerView(offer, session) {
@@ -267,10 +270,15 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     // Mémoire : seuls les messages qui ressemblent à un morceau de numéro y entrent (chatFragment).
     // Mission terminée : coordonnées verrouillées, le filtre d'avant paiement s'applique de nouveau.
     const paid = !!session.isPaid && !(await payment.missionLocked(session.offerId));
-    const fragment = paid ? null : chatFragment(text);
+    // « @ISD … » : question à l'assistante ISD, visible de son seul auteur (jamais transmise à
+    // l'autre partie). La mention n'est pas un pseudo de réseau social : le reste du message passe
+    // le filtre comme n'importe quel message.
+    const toAssistant = assistant.isMention(text);
+    const screened = toAssistant ? assistant.screenText(text) : text;
+    const fragment = paid ? null : chatFragment(screened);
     const previous = paid ? [] : recentFragments(session, role);
     const across = fragment ? chatPhoneAcross([...previous.map((f) => ({ d: f.d, pure: f.p !== false, intent: !!f.i })), fragment]) : null;
-    const direct = !paid && containsChatContact(text);
+    const direct = !paid && containsChatContact(screened);
     // Reconstitution incertaine (morceaux mêlés de mots, sans « mon numéro ») : message retenu avec
     // le rappel discret, SANS avertissement ni tentative comptée.
     if (!paid && !direct && across && !across.strong) {
@@ -337,7 +345,8 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     // Après un début de numéro (chaîne ouverte) : chaque élément numérique est masqué « ••• », le
     // message est livré masqué avec l'alerte ; UNE tentative par chaîne, seulement si les chiffres
     // réunis forment un numéro ivoirien (10 chiffres, ou 8 ancien format).
-    const chain = paid ? null : openChain(session, role);
+    // Question privée à l'assistante : rien à masquer pour l'autre partie, qui ne la voit pas.
+    const chain = paid || toAssistant ? null : openChain(session, role);
     if (chain) {
       const masked = maskNumericTokens(text);
       const next = { ...chain, n: chain.n + 1 };
@@ -368,13 +377,17 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
       setChain(session, role, next);
     }
 
-    const message = await ChatMessage.create({ ...base, senderRole: role, type: "text", message: text });
-    session.lastMessageAt = message.createdAt || new Date();
+    const message = await ChatMessage.create({
+      ...base, senderRole: role, type: "text", message: text,
+      ...(toAssistant ? { visibleTo: role, meta: { kind: assistant.KIND.question } } : {}),
+    });
+    // Une question privée ne fait pas remonter la discussion chez l'autre partie.
+    if (!toAssistant) session.lastMessageAt = message.createdAt || new Date();
     if (!session.lastReadAt) session.lastReadAt = {};
-    session.lastReadAt[role] = session.lastMessageAt;
+    session.lastReadAt[role] = message.createdAt || new Date();
     if (fragment) setFragments(session, role, [...previous, { d: fragment.d.slice(-12), p: fragment.pure, i: fragment.intent, at: new Date() }]);
     // Début suspect (« 07 09 », « +225 07 ») : livré tel quel, la chaîne s'ouvre pour la suite.
-    if (!paid && !chain) {
+    if (!paid && !chain && !toAssistant) {
       const start = chainStart(text);
       if (start) setChain(session, role, { at: new Date(), n: 0, digits: start, struck: false });
     }
@@ -388,8 +401,16 @@ router.post(["/sessions/:sessionId/messages", "/:offerId/messages"], auth, restr
     await session.save();
     chat.emitMessage(io, message, session);
     if (reminder) chat.emitMessage(io, reminder, session);
-    await notifyRecipient(io, session, role, text);
-    return res.status(201).json({ blocked: false, message: chat.publicMessage(message), reminder: reminder ? chat.publicMessage(reminder) : null });
+    if (toAssistant) {
+      // Réponse en temps réel (socket) quelques secondes plus tard ; jamais d'erreur pour l'utilisateur.
+      assistant.respond(io, session, role, req.user.id, text, { questionId: message._id })
+        .catch((err) => console.error("assistante ISD", err?.name || err));
+    } else {
+      await notifyRecipient(io, session, role, text);
+    }
+    return res.status(201).json({
+      blocked: false, message: chat.publicMessage(message), reminder: reminder ? chat.publicMessage(reminder) : null, assistant: toAssistant,
+    });
   } catch (err) {
     return serverError(res, err);
   }

@@ -146,4 +146,6 @@ server.listen(PORT, () => {
   if (process.env.NODE_ENV !== "test") require("./services/photoScan").warmUp();
   // Calendrier de mission : rappels, récapitulatif du matin, purge des fiches enfant (jamais en test).
   require("./services/calendar/scheduler").start(io);
+  // Relances de l'assistante ISD dans les discussions (jamais pendant les tests).
+  require("./services/assistantScheduler").start(io);
 });

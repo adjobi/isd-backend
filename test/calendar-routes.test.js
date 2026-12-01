@@ -717,9 +717,12 @@ describe("Notifications du calendrier : neutres, et réduites à une ligne une f
     await as(PROVIDER, "post", `${base}/salary/payments/${p.body.payment._id}/dispute`, { message: "Rien vu" });
     await as(PROVIDER, "put", `${base}/school/subjects`, { subjects: [{ name: "Maths", objectives: "Objectif confidentiel" }] });
     const all = JSON.stringify([db.all(Notification), events("calendar:notification")]);
-    for (const secret of ["Réviser", "Secret", "personnelle", "maladie", "Paludisme", "Enterrement", "61", "FCFA", "Mobile Money", "Rien vu", "confidentiel"]) {
+    for (const secret of ["Réviser", "Secret", "personnelle", "maladie", "Paludisme", "Enterrement", "FCFA", "Mobile Money", "Rien vu", "confidentiel"]) {
       assert.ok(!all.includes(secret), secret);
     }
+    // Montant (61 234) sous toutes ses écritures. Pas « 61 » seul : les identifiants générés au
+    // hasard (_id, ref) le contiennent parfois, ce qui faisait échouer le test sans fuite réelle.
+    assert.doesNotMatch(all, /61[\s\u00a0\u202f.,]?234/, "montant du salaire");
     assert.ok(titles2(FAMILY).includes("Matières mises à jour"), "l'autre partie est prévenue");
     const cal = db.all(MissionCalendar)[0];
     assert.equal(cal.subjectsUpdatedBy, "provider");

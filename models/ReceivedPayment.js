@@ -1,7 +1,8 @@
 const mongoose = require("mongoose");
 
 // Registre des paiements reçus sur le numéro ISD : SEULE source de vérité de la validation
-// automatique. Alimenté par l'équipe (capture du téléphone ISD lue par l'OCR, ou saisie manuelle).
+// automatique. Alimenté par l'équipe (capture ou PDF du téléphone / portail marchand ISD, relevé
+// marchand CSV / XLSX importé, ou saisie manuelle).
 // Une entrée de confiance "low" n'est jamais rapprochée tant que l'équipe ne l'a pas confirmée.
 // invoiceId n'est posé que par une mise à jour conditionnelle (invoiceId: null) : un reçu ne
 // règle jamais deux factures.
@@ -9,7 +10,7 @@ const historySchema = new mongoose.Schema(
   {
     at: { type: Date, default: Date.now },
     by: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
-    action: { type: String, enum: ["created", "updated", "confirmed", "matched", "released", "suspicion_overridden"], required: true },
+    action: { type: String, enum: ["created", "updated", "confirmed", "matched", "released", "suspicion_overridden", "verified_on_isd_account"], required: true },
     fields: [{ type: String }],
     invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: "Invoice", default: null },
   },
@@ -35,9 +36,21 @@ const receivedPaymentSchema = new mongoose.Schema(
       by: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
       at: { type: Date, default: null },
     },
-    source: { type: String, enum: ["ocr", "manual"], required: true },
+    source: { type: String, enum: ["ocr", "manual", "statement"], required: true },
     receiptId: { type: mongoose.Schema.Types.ObjectId, ref: "PaymentReceipt", default: null },
+    statementId: { type: mongoose.Schema.Types.ObjectId, ref: "MerchantStatement", default: null },
+    // Empreinte du fichier de relevé (gardée après la purge du relevé, journal de validation).
+    statementSha256: { type: String, default: null },
+    // Reçu incohérent (référence datée ≠ champ Date) : confiance faible, raison proof_inconsistent.
+    inconsistent: { type: Boolean, default: false },
     confidence: { type: String, enum: ["high", "low"], required: true },
+    // Raison d'une confiance faible imposée : "payer_receipt" = reçu côté PAYEUR (acheteur, expéditeur,
+    // « vous avez payé ») ; ne passe en "high" que si l'équipe atteste l'avoir vu sur le compte ISD.
+    lowReason: { type: String, enum: ["payer_receipt", null], default: null },
+    verifiedOnIsdAccount: {
+      by: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      at: { type: Date, default: null },
+    },
     invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: "Invoice", default: null },
     matchedAt: { type: Date, default: null },
     overpaidBy: { type: Number, default: 0 },

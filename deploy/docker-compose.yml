@@ -23,6 +23,9 @@ services:
   api:
     build: ..
     restart: unless-stopped
+    # Plafonds du conteneur : une lecture de capture / PDF / relevé piégée ne peut pas épuiser le serveur.
+    mem_limit: 1g
+    pids_limit: 256
     depends_on:
       mongo:
         condition: service_healthy
@@ -40,6 +43,7 @@ services:
       CHILD_DATA_KEY: ${CHILD_DATA_KEY:?CHILD_DATA_KEY manquant (relancez install.sh)}
       CHILD_DATA_KEYS_OLD: ${CHILD_DATA_KEYS_OLD:-}
       ISD_MOBILE_MONEY_NUMBER: ${ISD_MOBILE_MONEY_NUMBER:?ISD_MOBILE_MONEY_NUMBER manquant}
+      ISD_MERCHANT_NAMES: ${ISD_MERCHANT_NAMES:-}
       CORS_ORIGINS: https://${DOMAIN}${EXTRA_ORIGINS:-}
       PUBLIC_API_URL: https://${DOMAIN}
       WHATSAPP_ISD: ${WHATSAPP_ISD:-}

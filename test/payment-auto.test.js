@@ -12,10 +12,12 @@ const jwt = require("jsonwebtoken");
 const { MemoryDb, matches, norm } = require("./support/memoryDb");
 const { textBitmap, toJpeg, toPng } = require("./support/textImage");
 const { tokenFor, buildApp } = require("./helpers");
+const { makePdf } = require("./support/pdf");
 const Invoice = require("../models/Invoice");
 const PaymentProof = require("../models/PaymentProof");
 const PaymentReceipt = require("../models/PaymentReceipt");
 const ReceivedPayment = require("../models/ReceivedPayment");
+const MerchantStatement = require("../models/MerchantStatement");
 const AdminLog = require("../models/AdminLog");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
@@ -127,7 +129,7 @@ function savable(Model) {
 
 function seed() {
   db = new MemoryDb();
-  for (const M of [Invoice, PaymentProof, PaymentReceipt, ReceivedPayment, AdminLog, User, Notification, Offer, Setting]) db.install(M);
+  for (const M of [Invoice, PaymentProof, PaymentReceipt, ReceivedPayment, AdminLog, User, Notification, Offer, Setting, MerchantStatement]) db.install(M);
   savable(Invoice);
   db.seed(User, [
     { _id: FAMILY, role: "family", firstName: "Awa", lastName: "Koné", phone: "0701010101", email: "u1@test.isd", password: "x".repeat(20) },
@@ -156,6 +158,9 @@ beforeEach(() => {
   paymentRoutes.proofLimiter.reset();
   paymentRoutes.declareLimiter.reset();
   adminPaymentRoutes.receiptLimiter.reset();
+  adminPaymentRoutes.statementLimiter.reset();
+  adminPaymentRoutes.statementActionLimiter.reset();
+  paymentRoutes.proofIpLimiter.reset();
 });
 afterEach(() => mock.restoreAll());
 
@@ -311,20 +316,35 @@ describe("Rapprochement automatique", () => {
     assert.equal(rps().length, 1);
   });
 
-  test("trop-perçu : validée, écart noté et signalé à l'équipe", async () => {
-    await received({ amount: 5000 });
+  test("petit trop-perçu (≤ 1 000 F) : validée, écart noté, « à vérifier » (jamais « à rembourser » sans validation manuelle)", async () => {
+    await received({ amount: 3500 });
     const { proofId } = await proof();
     const r = await declare({ proofId });
     assert.equal(r.body.autoValidated, true);
-    assert.equal(inv(INV1).overpaidBy, 2000);
-    assert.equal(rps()[0].overpaidBy, 2000);
-    assert.ok(db.all(Notification).some((n) => n.userId === ADMIN && n.title === "Trop-perçu à rembourser"));
+    assert.equal(inv(INV1).overpaidBy, 500);
+    assert.equal(rps()[0].overpaidBy, 500);
+    assert.ok(db.all(Notification).some((n) => n.userId === ADMIN && n.title === "Trop-perçu à vérifier"));
+    assert.ok(!db.all(Notification).some((n) => n.title === "Trop-perçu à rembourser"));
     const list = await as("get", "/api/admin/payments/received?state=overpaid", T.admin);
     assert.equal(list.body.received.length, 1);
-    assert.equal(list.body.received[0].overpaidBy, 2000);
+    assert.equal(list.body.received[0].overpaidBy, 500);
     const admin = await as("get", "/api/admin/payments?status=paid", T.admin);
     assert.equal(admin.body.invoices[0].autoValidated, true);
-    assert.equal(admin.body.invoices[0].overpaidBy, 2000);
+    assert.equal(admin.body.invoices[0].overpaidBy, 500);
+  });
+
+  test("trop-perçu important (> 1 000 F) : jamais automatique (large_overpayment) ; « à rembourser » après validation manuelle", async () => {
+    await received({ amount: 5000 });
+    const { proofId } = await proof();
+    const r = await declare({ proofId });
+    assert.equal(r.body.autoValidated, false);
+    assert.deepEqual(inv(INV1).review.reasons, ["large_overpayment"]);
+    assert.ok(!db.all(Notification).some((n) => n.title.startsWith("Trop-perçu")));
+    const ok = await as("post", `/api/admin/payments/${INV1}/confirm`, T.admin);
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(inv(INV1).status, "paid");
+    assert.equal(inv(INV1).overpaidBy, 2000);
+    assert.ok(db.all(Notification).some((n) => n.userId === ADMIN && n.title === "Trop-perçu à rembourser"));
   });
 
   test("identifiant presque identique (O/0) : jamais validé, suggestion à l'équipe", async () => {
@@ -333,12 +353,12 @@ describe("Rapprochement automatique", () => {
     const r = await declare({ proofId, transactionRef: "MP261201.153O.A12345" });
     assert.equal(r.body.autoValidated, false);
     assert.equal(inv(INV1).status, "submitted");
-    assert.deepEqual(inv(INV1).review.reasons, ["proof_ref_mismatch", "ref_near_match"]);
+    assert.deepEqual(inv(INV1).review.reasons, ["ref_near_match"]); // O/0 sur la capture : confusion OCR tolérée ; registre toujours exact
     assert.equal(inv(INV1).review.state, "mismatch");
     const review = await as("get", "/api/admin/payments/review", T.admin);
     assert.equal(review.status, 200);
     const item = review.body.invoices[0];
-    assert.deepEqual(item.reasons, ["proof_ref_mismatch", "ref_near_match"]);
+    assert.deepEqual(item.reasons, ["ref_near_match"]);
     assert.deepEqual(item.reasonLabels.map((r) => r.code), item.reasons);
     assert.equal(item.proof.ocr.transactionRef, "MP261201.1530.A12345");
     assert.ok(item.candidates.some((c) => c.transactionRef === "MP261201.1530.A12345" && c.why === "near_ref"));
@@ -850,7 +870,7 @@ describe("Revue : limites et divers (M4, M5, F1, F2)", () => {
     db.seed(PaymentReceipt, { _id: "64c00000000000000000bb09", uploadedBy: ADMIN, mime: "image/jpeg", sha256: "f".repeat(64), file: Buffer.from([1]), hasFile: true, createdAt: new Date(now - 100 * DAY), deleteAfter: new Date(now - 10 * DAY) });
     db.seed(ReceivedPayment, { operator: "orange", transactionRef: "TX-RECENT-01", amount: 3000, source: "ocr", confidence: "high", createdBy: ADMIN, receiptId: "64c00000000000000000bb09", invoiceId: INV2, matchedAt: new Date(now - 5 * DAY) });
     const r = await purgePaymentImages(now);
-    assert.deepEqual(r, { orphans: 0, proofs: 0, receipts: 0, senderNames: 0 });
+    assert.deepEqual(r, { orphans: 0, proofs: 0, receipts: 0, senderNames: 0, statements: 0 });
     const rc = db.all(PaymentReceipt)[0];
     assert.equal(rc.hasFile, true);
     assert.equal(new Date(rc.deleteAfter).getTime(), new Date(now - 5 * DAY).getTime() + 90 * DAY);
@@ -983,5 +1003,381 @@ describe("E2E : faibles", () => {
     const r = await request(app).post(`/api/payments/${OFFER1}/proof`).set("Authorization", `Bearer ${T.family}`)
       .attach("image", big, { filename: "c.jpg", contentType: "image/jpeg" });
     assert.equal(r.status, 413);
+  });
+});
+
+// ================================
+// Reçus PDF, paiements marchands, relevés (exemples synthétiques)
+// ================================
+const p2 = (n) => String(n).padStart(2, "0");
+const MONTHS_FR = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+// « 1 déc. 2026 3:30 PM » (Wave, 12 h).
+const wave12h = (d) => { const h = d.getUTCHours(); return `${d.getUTCDate()} ${MONTHS_FR[d.getUTCMonth()]} ${d.getUTCFullYear()} ${h % 12 || 12}:${p2(d.getUTCMinutes())} ${h < 12 ? "AM" : "PM"}`; };
+const waveReceipt = ({ merchant = "ISD Services", amount = "3.000F", at = NOW(), id = "T_K7Q2M9X4B8N3P5R1" } = {}) => [
+  "wave", "Reçu de Transaction", "Type de transaction Paiement", `Marchand ${merchant}`, `Montant ${amount}`,
+  "Acheteur Koné Awa", "07 01 01 01 01", "Statut Effectué", "Frais 0F", `Date et heure ${wave12h(new Date(at))}`,
+  "Référence 0100000000001", "TVA 568,90F", "Coût de l'énergie 3.362,72F", "Référence de transaction 0a1b2c3d4e5f60718293",
+  "Message Plus d'info au 179", `ID de la Transaction Wave ${id}`,
+].join("\n");
+// Reçu Orange MERCHPAY en PDF ; la référence porte la date et l'heure du champ Date.
+const orangePdf = ({ to = "0707070707", at = new Date("2026-11-23T16:58:00Z"), refDate = null, amount = "3 000 FCFA", title } = {}) => {
+  const d = new Date(at);
+  const r = new Date(refDate || at);
+  const ref = `MP${String(r.getUTCFullYear()).slice(2)}${p2(r.getUTCMonth() + 1)}${p2(r.getUTCDate())}.${p2(r.getUTCHours())}${p2(r.getUTCMinutes())}.A12345`;
+  return makePdf([[
+    ["Montant transféré"], [amount], ["Détails du bénéficiaire"], ["Numéro", to], ["Détail de la transaction"], ["Expéditeur", "0701010101"],
+    ["Date", `${p2(d.getUTCDate())}-${p2(d.getUTCMonth() + 1)}-${d.getUTCFullYear()} ,${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}`],
+    ["Type de service", "MERCHPAY"], ["Référence", ref], ["Détail du compte"], ["Compte", "Principal"], ["Montant du transfert", amount],
+  ]], { title });
+};
+const uploadFile = (url, token, buf, { field = "image", filename = "recu.pdf", contentType = "application/pdf", fields = {} } = {}) => {
+  let r = request(app).post(url).set("Authorization", `Bearer ${token}`);
+  for (const [k, v] of Object.entries(fields)) r = r.field(k, v);
+  return r.attach(field, buf, { filename, contentType });
+};
+const withMerchantNames = async (value, fn) => {
+  const before = process.env.ISD_MERCHANT_NAMES;
+  if (value == null) delete process.env.ISD_MERCHANT_NAMES; else process.env.ISD_MERCHANT_NAMES = value;
+  try { return await fn(); } finally { if (before === undefined) delete process.env.ISD_MERCHANT_NAMES; else process.env.ISD_MERCHANT_NAMES = before; }
+};
+
+describe("Reçus PDF (famille et équipe)", () => {
+  test("capture famille en PDF : texte lu, PDF chiffré, revu en texte seulement (jamais les octets)", async () => {
+    const r = await uploadFile(`/api/payments/${OFFER1}/proof`, T.family, orangePdf());
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    assert.equal(r.body.kind, "pdf");
+    assert.equal(r.body.mime, "application/pdf");
+    assert.deepEqual([r.body.ocr.status, r.body.ocr.operator, r.body.ocr.transactionRef, r.body.ocr.amount, r.body.ocr.recipientMatch], ["done", "orange", "MP261123.1658.A12345", 3000, true]);
+    assert.deepEqual(r.body.ocr.warnings, []);
+    const [stored] = db.all(PaymentProof);
+    assert.equal(stored.mime, "application/pdf");
+    assert.ok(Buffer.isBuffer(stored.file) && !stored.file.includes(Buffer.from("%PDF")), "PDF chiffré");
+    assert.ok(stored.normSha256, "empreinte du texte");
+    assert.ok(!/MERCHPAY|0701010101/.test(JSON.stringify({ ...stored, file: undefined })), "aucun texte brut en base");
+    const img = await as("get", `/api/payments/${OFFER1}/proof/${r.body.proofId}/image?original=1`, T.family);
+    assert.equal(img.status, 200);
+    assert.equal(img.body.kind, "pdf");
+    assert.equal(img.body.image, undefined);
+    assert.equal(img.body.file, undefined); // jamais d'octets pour la famille, même avec ?original=1
+    assert.equal(img.body.mime, "application/pdf");
+    assert.equal(img.body.pages, 1);
+    assert.ok(img.body.text.includes("Expéditeur 0701010101"));
+    // Champ `file` accepté aussi.
+    const viaFile = await uploadFile(`/api/payments/${OFFER1}/proof`, T.family, orangePdf({ title: "autre" }), { field: "file" });
+    assert.equal(viaFile.status, 201);
+  });
+
+  test("PDF scanné : lecture échouée et message « envoyez une capture d'écran »", async () => {
+    const r = await uploadFile(`/api/payments/${OFFER1}/proof`, T.family, makePdf([[]], { noText: true }));
+    assert.equal(r.status, 201);
+    assert.equal(r.body.ocr.status, "failed");
+    assert.equal(r.body.message, "PDF sans texte lisible : envoyez une capture d'écran.");
+    assert.deepEqual(r.body.ocr.warnings, [{ code: "unreadable", message: "PDF sans texte lisible : envoyez une capture d'écran." }]);
+  });
+
+  test("PDF refusés : chiffré, trop de pages", async () => {
+    const enc = await uploadFile(`/api/payments/${OFFER1}/proof`, T.family, makePdf([[["Montant", "3 000 FCFA"]]], { encrypt: true }));
+    assert.equal(enc.status, 400);
+    assert.match(enc.body.message, /protégé/);
+    const long = await uploadFile(`/api/payments/${OFFER1}/proof`, T.family, makePdf(Array.from({ length: 6 }, () => [["Page", "x"]])));
+    assert.equal(long.status, 400);
+    assert.match(long.body.errors.image, /5 pages/);
+    assert.equal(db.all(PaymentProof).length, 0);
+  });
+
+  test("reçu PDF incohérent (référence ≠ date) : avertit l'équipe (proof_inconsistent), jamais la famille", async () => {
+    const at = new Date(Date.now() - 60000);
+    const r = await uploadFile(`/api/payments/${OFFER1}/proof`, T.family, orangePdf({ at, refDate: new Date(at.getTime() - 3 * 3600000) }));
+    assert.equal(r.status, 201);
+    assert.deepEqual(r.body.ocr.warnings, []);
+    assert.equal(db.all(PaymentProof)[0].ocr.inconsistent, true);
+    const d = await declare({ proofId: r.body.proofId, transactionRef: r.body.ocr.transactionRef });
+    assert.equal(d.status, 200, JSON.stringify(d.body));
+    assert.ok(inv(INV1).review.reasons.includes("proof_inconsistent"));
+  });
+
+  test("équipe : même PDF (ou même texte ré-exporté) qu'une capture famille → suspect", async () => {
+    await uploadFile(`/api/payments/${OFFER1}/proof`, T.family, orangePdf({ title: "famille" }));
+    const same = await uploadFile("/api/admin/payments/receipts", T.admin, orangePdf({ title: "famille" }));
+    assert.equal(same.status, 201);
+    assert.equal(same.body.kind, "pdf");
+    assert.equal(same.body.suspicious, "same_as_family_proof");
+    const reexported = await uploadFile("/api/admin/payments/receipts", T.admin, orangePdf({ title: "réexport" }));
+    assert.equal(reexported.body.suspicious, "same_as_family_proof");
+    assert.ok(reexported.body.transactions.every((t) => t.confidence === "low"));
+    // Équipe : texte extrait à la volée ; octets d'origine seulement avec ?original=1 (journalisé).
+    const img = await as("get", `/api/admin/payments/receipts/${same.body.receiptId}/image`, T.admin);
+    assert.deepEqual([img.body.kind, img.body.pages, img.body.file, img.body.image], ["pdf", 1, undefined, undefined]);
+    assert.ok(img.body.text.some((l) => l.startsWith("Type de service")));
+    const orig = await as("get", `/api/admin/payments/receipts/${same.body.receiptId}/image?original=1`, T.admin);
+    assert.ok(orig.body.file.startsWith("data:application/pdf;base64,JVBERi0"));
+    const logs = db.all(AdminLog).filter((l) => l.action === "payment_receipt_viewed");
+    assert.deepEqual(logs.map((l) => l.details.original), [false, true]);
+    assert.ok(!db.all(PaymentReceipt).some((x) => "text" in x), "texte jamais stocké");
+  });
+
+  test("équipe : reçu PDF MERCHPAY vers ISD → entrant mais « low » (payer_receipt) ; incohérent → low", async () => {
+    const at = new Date(Date.now() - 60000);
+    const ok = await uploadFile("/api/admin/payments/receipts", T.admin, orangePdf({ at }));
+    assert.equal(ok.body.transactions.length, 1);
+    assert.equal(ok.body.transactions[0].confidence, "low");
+    assert.equal(ok.body.transactions[0].lowReason, "payer_receipt");
+    assert.equal(ok.body.transactions[0].inconsistent, false);
+    const bad = await uploadFile("/api/admin/payments/receipts", T.admin, orangePdf({ at, refDate: new Date(at.getTime() - 7200000), title: "x" }));
+    assert.equal(bad.body.transactions[0].confidence, "low");
+    assert.equal(bad.body.transactions[0].inconsistent, true);
+    const other = await uploadFile("/api/admin/payments/receipts", T.admin, orangePdf({ at, to: "0505050505", title: "y" }));
+    assert.equal(other.body.transactions.length, 0); // reçu payeur vers quelqu'un d'autre : ignoré
+    assert.equal(other.body.ignored, 1);
+  });
+});
+
+describe("Paiement marchand Wave (reçu payeur)", () => {
+  test("famille : bénéficiaire marchand inconnu (ISD_MERCHANT_NAMES vide) → pas d'avertissement « destinataire »", async () => {
+    await withMerchantNames("", async () => {
+      const body = await proof(T.family, OFFER1, waveReceipt());
+      assert.equal(body.ocr.recipientMatch, null);
+      assert.equal(body.ocr.transactionRef, "T_K7Q2M9X4B8N3P5R1");
+      assert.equal(body.ocr.amount, 3000);
+      assert.deepEqual(body.ocr.warnings, []);
+    });
+    await withMerchantNames("ISD Services", async () => {
+      const other = await proof(T.family, OFFER1, waveReceipt({ merchant: "Prépayé Électricité" }), IMG_OTHER);
+      assert.deepEqual(other.ocr.warnings.map((w) => w.code), ["recipient_mismatch"]);
+    });
+  });
+
+  test("équipe : reçu payeur vers le marchand ISD → entrant, rapproché et validé ; bénéficiaire inconnu → « low » à attester", async () => {
+    seedDeclared(INV1, "T_K7Q2M9X4B8N3P5R1", { operator: "wave" });
+    ocrText = waveReceipt();
+    // Bénéficiaire non reconnu (ISD_MERCHANT_NAMES vide) : enregistré en « low » (payer_receipt), jamais rapproché seul.
+    const unknown = await withMerchantNames("", () => upload("/api/admin/payments/receipts", T.admin, IMG_RECEIPT));
+    assert.equal(unknown.body.transactions.length, 1);
+    assert.deepEqual([unknown.body.transactions[0].confidence, unknown.body.transactions[0].lowReason, unknown.body.transactions[0].matched], ["low", "payer_receipt", null]);
+    assert.equal((await as("delete", `/api/admin/payments/received/${unknown.body.transactions[0].id}`, T.admin)).status, 200);
+    const r = await withMerchantNames("ISD Services", () => upload("/api/admin/payments/receipts", T.admin, IMG_RECEIPT2));
+    assert.equal(r.status, 201);
+    const [t] = r.body.transactions;
+    // Reçu PAYEUR : jamais « high » d'office, même bénéficiaire ISD reconnu.
+    assert.deepEqual([t.operator, t.transactionRef, t.amount, t.confidence, t.lowReason], ["wave", "T_K7Q2M9X4B8N3P5R1", 3000, "low", "payer_receipt"]);
+    assert.equal(t.senderMasked, "07 •• •• •• 01 · Kone A."); // texte lu normalisé (accents retirés)
+    assert.equal(t.matched, null);
+    assert.equal(inv(INV1).status, "submitted");
+    // Confirmation sans attestation : refusée.
+    const noAttest = await as("put", `/api/admin/payments/received/${t.id}`, T.admin, {});
+    assert.equal(noAttest.status, 409);
+    assert.equal(noAttest.body.code, "payer_receipt");
+    // Attestation « vu sur le compte ISD » : high, rapprochement, journal (admin, date).
+    const ok = await as("put", `/api/admin/payments/received/${t.id}`, T.admin, { verifiedOnIsdAccount: true });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.received.confidence, "high");
+    assert.ok(ok.body.received.verifiedOnIsdAccount.at);
+    assert.deepEqual(ok.body.matched, { invoiceReference: "ISD-AAAA22" }); // acheteur = famille (numéro et nom)
+    assert.equal(inv(INV1).status, "paid");
+    const rp = rps()[0];
+    assert.equal(String(rp.verifiedOnIsdAccount.by), ADMIN);
+    assert.ok(rp.history.some((h) => h.action === "verified_on_isd_account" && String(h.by) === ADMIN));
+    assert.ok(db.all(AdminLog).some((l) => l.action === "received_payment_updated" && l.details.verifiedOnIsdAccount === true));
+    const auto = db.all(AdminLog).find((l) => l.action === "payment_auto_validated");
+    assert.equal(auto.details.registryVerifiedOnIsdAccount.by, ADMIN);
+  });
+
+  test("SMS entrant du téléphone ISD : reste « high » (source côté ISD)", async () => {
+    ocrText = receiptSms({ ref: "MP261201.1530.A12345" });
+    const r = await upload("/api/admin/payments/receipts", T.admin, IMG_RECEIPT);
+    assert.equal(r.body.transactions[0].confidence, "high");
+    assert.equal(r.body.transactions[0].lowReason, null);
+  });
+});
+
+describe("Relevés du compte marchand (CSV / XLSX)", () => {
+  const csv = (rows) => Buffer.from(["ID de transaction;Date;Montant;Expéditeur;Statut;Type", ...rows].join("\n"), "utf8");
+  const upStatement = (buf, opts = {}) => uploadFile("/api/admin/payments/statements", T.admin, buf, { field: "file", filename: "releve.csv", contentType: "text/csv", ...opts });
+  const STATEMENT = () => csv([
+    `MP261201.1530.A12345;${fmt(NOW())};3 000;Awa Koné 0701010101;Réussi;Paiement marchand`,
+    `MP261201.1531.B12345;${fmt(NOW())};5 000;0505998877;Réussi;Paiement marchand`,
+    `MP261201.1530.A12345;${fmt(NOW())};3 000;Awa Koné 0701010101;Réussi;Paiement marchand`,
+    `TX-LOW-0001;${fmt(NOW())};2 000;=HYPERLINK("http://x");Réussi;Paiement`,
+    `MP261201.1532.C12345;${fmt(NOW())};4 000;0505998877;Échec;Paiement marchand`,
+  ]);
+
+  test("aperçu : colonnes, mapping par noms, 20 premières lignes interprétées, relevé chiffré, journal", async () => {
+    const r = await upStatement(STATEMENT());
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    assert.equal(r.body.format, "csv");
+    assert.deepEqual(r.body.columns, ["ID de transaction", "Date", "Montant", "Expéditeur", "Statut", "Type"]);
+    assert.deepEqual(r.body.mapping, { ref: "ID de transaction", amount: "Montant", date: "Date", time: null, sender: "Expéditeur", status: "Statut", direction: "Type" });
+    assert.equal(r.body.samples[3], "Awa Koné 07 •• •• •• 01");
+    assert.equal(r.body.total, 5);
+    assert.equal(r.body.ignored, 2); // opérateur inconnu (TX-LOW-0001), échec
+    const [first] = r.body.rows;
+    assert.deepEqual(Object.keys(first).sort(), ["amount", "confidence", "date", "direction", "hasTime", "line", "ok", "operator", "reason", "reasonLabel", "ref", "sender", "status"].sort());
+    assert.deepEqual([first.ref, first.amount, first.sender, first.status, first.direction, first.ok, first.confidence], ["MP261201.1530.A12345", 3000, "07 •• •• •• 01 · Awa K.", "success", "in", true, "high"]);
+    assert.ok(!r.body.rows.some((x) => /^[=+\-@]/.test(x.sender || "")));
+    const [doc] = db.col("MerchantStatement");
+    assert.ok(!Buffer.from(doc.rows).includes(Buffer.from("0701010101")), "lignes chiffrées");
+    assert.ok(doc.deleteAfter > new Date(Date.now() + 89 * DAY));
+    assert.ok(db.all(AdminLog).some((l) => l.action === "statement_uploaded" && l.details.total === 5));
+  });
+
+  test("aperçu recalculé avec un autre mapping ; mapping invalide refusé", async () => {
+    const { body } = await upStatement(STATEMENT());
+    const again = await as("post", `/api/admin/payments/statements/${body.statementId}/preview`, T.admin, { mapping: { status: null }, operator: "orange" });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.mapping.status, null);
+    assert.equal(again.body.ignored, 0); // sans statut : tout « réussi » ; opérateur choisi
+    assert.equal(again.body.rows.length, 5);
+    const bad = await as("post", `/api/admin/payments/statements/${body.statementId}/preview`, T.admin, { mapping: { ref: "Inexistante" } });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.errors.ref, "Colonne inconnue");
+    const badOp = await as("post", `/api/admin/payments/statements/${body.statementId}/preview`, T.admin, { operator: "paypal" });
+    assert.equal(badOp.status, 400);
+  });
+
+  test("import : entrants réussis seulement, doublons comptés, confiance, rapprochement, journal, une seule fois", async () => {
+    seedDeclared(INV1, "MP261201.1530.A12345");
+    db.seed(ReceivedPayment, { operator: "orange", transactionRef: "MP261201.1531.B12345", amount: 5000, source: "manual", confidence: "high", createdBy: ADMIN });
+    const { body } = await upStatement(STATEMENT());
+    // Attestation « exporté du portail ISD » obligatoire.
+    const noAttest = await as("post", `/api/admin/payments/statements/${body.statementId}/import`, T.admin, { mapping: body.mapping, operator: "orange" });
+    assert.equal(noAttest.status, 400);
+    assert.ok(noAttest.body.errors.exportedFromIsdPortal);
+    const r = await as("post", `/api/admin/payments/statements/${body.statementId}/import`, T.admin, { mapping: body.mapping, operator: "orange", exportedFromIsdPortal: true });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.imported, 2);
+    assert.equal(r.body.duplicates, 2); // déjà au registre + répété dans le fichier
+    assert.equal(r.body.ignored, 1); // échec
+    assert.equal(r.body.low, 1); // TX-LOW-0001 : format inconnu
+    // Lignes qui rapprochent une facture : listées (référence, identifiant, numéro de ligne).
+    assert.deepEqual(r.body.matched, [{ invoiceReference: "ISD-AAAA22", transactionRef: "MP261201.1530.A12345", line: 2 }]);
+    assert.equal(inv(INV1).status, "paid");
+    const imported = rps().filter((x) => x.source === "statement");
+    assert.equal(imported.length, 2);
+    const [doc] = db.col("MerchantStatement");
+    assert.ok(imported.every((x) => String(x.statementId) === String(body.statementId) && x.statementSha256 === doc.sha256 && !/^[=+\-@]/.test(x.senderMasked || "")));
+    const log = db.all(AdminLog).find((l) => l.action === "statement_imported");
+    assert.deepEqual([log.details.imported, log.details.filename, log.details.sha256, log.details.exportedFromIsdPortal], [2, "releve.csv", doc.sha256, true]);
+    const auto = db.all(AdminLog).find((l) => l.action === "payment_auto_validated");
+    assert.deepEqual([auto.details.registrySource, String(auto.details.registryStatementId), auto.details.registryStatementSha256], ["statement", String(body.statementId), doc.sha256]);
+    // Lignes chiffrées purgées dès l'import ; compteurs et empreinte gardés.
+    assert.equal(doc.hasRows, false);
+    assert.equal(doc.rows, undefined);
+    assert.equal(doc.result.imported, 2);
+    assert.equal(String(doc.exportedFromIsdPortal.by), ADMIN);
+    const twice = await as("post", `/api/admin/payments/statements/${body.statementId}/import`, T.admin, { mapping: body.mapping, exportedFromIsdPortal: true });
+    assert.equal(twice.status, 409);
+    assert.equal((await as("post", `/api/admin/payments/statements/${body.statementId}/preview`, T.admin, {})).status, 409);
+  });
+
+  test("relevé XLSX (valeurs seulement) importé", async () => {
+    const ExcelJS = require("exceljs");
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet("Feuille");
+    ws.addRow(["Transaction ID", "Date", "Amount", "Status"]);
+    ws.addRow(["T_K7Q2M9X4B8N3P5R9", new Date(Math.floor(Date.now() / 60000) * 60000 - 60000), 3000, "Succeeded"]);
+    ws.addRow(["T_K7Q2M9X4B8N3P5R8", new Date(), { formula: "SUM(1,2)", result: 3 }, "Succeeded"]);
+    const buf = Buffer.from(await wb.xlsx.writeBuffer());
+    const up = await upStatement(buf, { filename: "releve.xlsx", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    assert.equal(up.status, 201, JSON.stringify(up.body));
+    assert.equal(up.body.format, "xlsx");
+    assert.equal(up.body.formulasIgnored, 1);
+    assert.equal(up.body.needsSuccessfulIncomingOnly, true); // pas de colonne de sens
+    assert.equal(up.body.rows[0].confidence, "low");
+    const r = await as("post", `/api/admin/payments/statements/${up.body.statementId}/import`, T.admin, { exportedFromIsdPortal: true, successfulIncomingOnly: true });
+    assert.equal(r.body.imported, 1);
+    assert.equal(r.body.ignored, 1);
+    assert.equal(rps()[0].confidence, "high"); // attestation « que des entrants réussis »
+    assert.equal(rps()[0].operator, "wave");
+    assert.equal(db.all(AdminLog).find((l) => l.action === "statement_imported").details.successfulIncomingOnly, true);
+  });
+
+  test("sans statut ni sens et sans attestation : toutes les lignes en confiance faible", async () => {
+    const up = await upStatement(Buffer.from(`Référence;Date;Montant\nMP261201.1530.A12345;${fmt(NOW())};3 000\n`));
+    const r = await as("post", `/api/admin/payments/statements/${up.body.statementId}/import`, T.admin, { exportedFromIsdPortal: true });
+    assert.equal(r.body.imported, 1);
+    assert.equal(r.body.low, 1);
+    assert.equal(rps()[0].confidence, "low");
+  });
+
+  test("plus de 20 % de statuts / sens non reconnus : import refusé avec un message clair", async () => {
+    const up = await upStatement(csv([
+      `MP261201.1530.A12345;${fmt(NOW())};3 000;0701010101;Réussi;Paiement`,
+      `MP261201.1531.A12346;${fmt(NOW())};3 000;0701010101;???;Paiement`,
+      `MP261201.1532.A12347;${fmt(NOW())};3 000;0701010101;Réussi;Divers`,
+    ]));
+    assert.equal(up.body.unrecognized, 2);
+    assert.equal(up.body.importBlocked, true);
+    const r = await as("post", `/api/admin/payments/statements/${up.body.statementId}/import`, T.admin, { exportedFromIsdPortal: true });
+    assert.equal(r.status, 400);
+    assert.match(r.body.message, /non reconnu sur 2 ligne\(s\) sur 3/);
+    assert.equal(rps().length, 0);
+  });
+
+  test("verrou d'import : bloquant pendant 10 min, repris au-delà", async () => {
+    const { body } = await upStatement(STATEMENT());
+    const doc = db.col("MerchantStatement")[0];
+    doc.status = "importing";
+    doc.importingAt = new Date(Date.now() - 60000);
+    const busy = await as("post", `/api/admin/payments/statements/${body.statementId}/import`, T.admin, { exportedFromIsdPortal: true, operator: "orange" });
+    assert.equal(busy.status, 409);
+    db.col("MerchantStatement")[0].importingAt = new Date(Date.now() - 11 * 60000);
+    const resumed = await as("post", `/api/admin/payments/statements/${body.statementId}/import`, T.admin, { exportedFromIsdPortal: true, operator: "orange" });
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+  });
+
+  test("aperçu / import limités (30 par heure)", async () => {
+    const { body } = await upStatement(STATEMENT());
+    for (let i = 0; i < 30; i += 1) await as("post", `/api/admin/payments/statements/${body.statementId}/preview`, T.admin, {});
+    assert.equal((await as("post", `/api/admin/payments/statements/${body.statementId}/preview`, T.admin, {})).status, 429);
+    assert.equal((await as("post", `/api/admin/payments/statements/${body.statementId}/import`, T.admin, { exportedFromIsdPortal: true })).status, 429);
+  });
+
+  test("erreurs : 404, 410 (expiré), 403 hors équipe, 413, ancien XLS, sans en-tête, 429", async () => {
+    assert.equal((await as("post", "/api/admin/payments/statements/64c0000000000000000000ff/preview", T.admin, {})).status, 404);
+    const { body } = await upStatement(STATEMENT());
+    db.col("MerchantStatement")[0].deleteAfter = new Date(Date.now() - 1000);
+    assert.equal((await as("post", `/api/admin/payments/statements/${body.statementId}/import`, T.admin, { exportedFromIsdPortal: true })).status, 410);
+    assert.equal((await as("post", `/api/admin/payments/statements/${body.statementId}/preview`, T.admin, {})).status, 410);
+    assert.equal((await uploadFile("/api/admin/payments/statements", T.family, STATEMENT(), { field: "file", contentType: "text/csv" })).status, 403);
+    assert.equal((await upStatement(Buffer.alloc(5 * 1024 * 1024 + 10, 0x41))).status, 413);
+    const xls = await upStatement(Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0]), Buffer.alloc(100)]));
+    assert.equal(xls.status, 400);
+    assert.match(xls.body.message, /XLSX ou CSV/);
+    assert.equal((await upStatement(Buffer.from("a;b;c\n1;2;3\n"))).status, 400);
+    for (let i = 0; i < 20; i += 1) await upStatement(Buffer.from("x"));
+    assert.equal((await upStatement(STATEMENT())).status, 429);
+  });
+
+  test("conservation : relevé supprimé 90 jours après l'envoi", async () => {
+    const { body } = await upStatement(STATEMENT());
+    assert.ok(body.statementId);
+    db.col("MerchantStatement")[0].deleteAfter = new Date(Date.now() - 1000);
+    const r = await purgePaymentImages(new Date());
+    assert.equal(r.statements, 1);
+    assert.equal(db.col("MerchantStatement").length, 0);
+  });
+});
+
+describe("Revue sécurité : limites de lecture", () => {
+  test("captures : limite globale par adresse IP (30 par heure), avant l'authentification", async () => {
+    for (let i = 0; i < 30; i += 1) await request(app).post(`/api/payments/${OFFER1}/proof`);
+    const r = await request(app).post(`/api/payments/${OFFER1}/proof`).set("Authorization", `Bearer ${T.family}`);
+    assert.equal(r.status, 429);
+  });
+
+  test("file de lecture : une place réservée à l'équipe quand les familles occupent la leur", async () => {
+    const finish = [];
+    mock.method(paymentOcr, "recognizeText", () => new Promise((resolve) => { finish.push(resolve); }));
+    const fams = [paymentOcr.analyze(IMG), paymentOcr.analyze(IMG_OTHER)];
+    while (paymentOcr.activeCount("family") < 2) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(await paymentOcr.analyze(IMG_RECEIPT), { busy: true }); // famille : file pleine
+    const team = paymentOcr.analyze(IMG_RECEIPT2, { pool: "team" });
+    while (paymentOcr.activeCount("team") < 1) await new Promise((r) => setTimeout(r, 20));
+    const teamResult = await team;
+    assert.ok(teamResult.ocr, "l'équipe est lue malgré la file des familles pleine");
+    finish.forEach((f) => f("texte"));
+    await Promise.all(fams);
+    for (let i = 0; i < 50 && paymentOcr.activeCount() > 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(paymentOcr.activeCount(), 0);
   });
 });

@@ -15,10 +15,12 @@ const paymentProofSchema = new mongoose.Schema(
     kind: { type: String, enum: ["family_proof"], default: "family_proof" },
     file: { type: Buffer, select: false },
     hasFile: { type: Boolean, default: true },
-    mime: { type: String, enum: ["image/jpeg", "image/png"], required: true },
+    // Image ré-encodée (JPEG) ou reçu PDF conservé tel quel (couche texte lue, jamais exécuté).
+    mime: { type: String, enum: ["image/jpeg", "image/png", "application/pdf"], required: true },
     size: { type: Number, default: 0 },
     sha256: { type: String, required: true },
-    // Empreinte de l'image ré-encodée (normalisée) : détecte une capture ré-enregistrée / sans EXIF.
+    // Empreinte de l'image ré-encodée (normalisée) : détecte une capture ré-enregistrée / sans EXIF ;
+    // pour un PDF : empreinte de son texte normalisé (même reçu ré-exporté).
     normSha256: { type: String, default: null },
     ocr: {
       status: { type: String, enum: ["done", "failed", "pending"], default: "pending" },
@@ -28,6 +30,8 @@ const paymentProofSchema = new mongoose.Schema(
       operator: { type: String, enum: ["wave", "orange", "mtn", "moov", null], default: null },
       at: { type: Date, default: null },
       rawLen: { type: Number, default: 0 },
+      // Reçu incohérent (référence Orange dont la date / l'heure diffère du champ Date) : revue manuelle.
+      inconsistent: { type: Boolean, default: false },
     },
     declaredAt: { type: Date, default: null },
     deleteAfter: { type: Date, default: null },

@@ -284,13 +284,18 @@ const proofLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, max: 10, key: (req) => (req.user?.id ? `proof:${req.user.id}` : null),
   message: "Trop de captures envoyées. Réessayez dans une heure.",
 });
+// Limite globale par adresse IP (plusieurs comptes derrière une même IP), avant même l'authentification.
+const proofIpLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, max: 30, key: (req) => `proof-ip:${req.ip || "inconnue"}`,
+  message: "Trop de captures envoyées depuis cette connexion. Réessayez dans une heure.",
+});
 const PROOF_WARNINGS = {
   recipient_mismatch: () => "Le destinataire sur la capture ne semble pas être le numéro ISD. Vérifiez avant d'envoyer.",
   amount_too_low: (read, due) => `Le montant lu (${francs(read)}) est inférieur au montant dû (${francs(due)}).`,
   unreadable: () => "Nous n'avons pas pu lire la capture. Saisissez l'identifiant vous-même.",
 };
 
-router.post("/:offerId/proof", auth, proofLimiter, imageUpload, async (req, res) => {
+router.post("/:offerId/proof", proofIpLimiter, auth, proofLimiter, imageUpload, async (req, res) => {
   try {
     const { invoice, role } = await loadInvoice(req, res);
     if (!invoice) return undefined;
@@ -307,14 +312,14 @@ router.post("/:offerId/proof", auth, proofLimiter, imageUpload, async (req, res)
     if (!file) return res.status(503).json({ message: "Envoi de capture indisponible pour le moment. Réessayez plus tard." });
 
     // Seuls les champs extraits sont gardés ; le texte lu est oublié ici.
-    let read = { transactionRef: null, amount: null, operator: null, recipientMatch: null, found: false };
+    let read = { transactionRef: null, amount: null, operator: null, recipientMatch: null, inconsistent: false, found: false };
     const rawLen = result.ocr.text.length;
     if (result.ocr.status === "done") read = analyzeFamilyProof(result.ocr.text, { isdNumber: process.env.ISD_MOBILE_MONEY_NUMBER });
     result.ocr.text = null;
     const now = new Date();
     const ocr = {
       status: result.ocr.status, transactionRef: read.transactionRef, amount: read.amount,
-      recipientMatch: read.recipientMatch, operator: read.operator, at: now, rawLen,
+      recipientMatch: read.recipientMatch, operator: read.operator, at: now, rawLen, inconsistent: !!read.inconsistent,
     };
     await PaymentProof.create({
       _id, invoiceId: invoice._id, offerId: invoice.offerId, family: req.user.id, file, hasFile: true,
@@ -330,10 +335,15 @@ router.post("/:offerId/proof", auth, proofLimiter, imageUpload, async (req, res)
     const warnings = [];
     if (ocr.recipientMatch === false) warnings.push({ code: "recipient_mismatch", message: PROOF_WARNINGS.recipient_mismatch() });
     if (ocr.amount != null && ocr.amount < invoice.amount) warnings.push({ code: "amount_too_low", message: PROOF_WARNINGS.amount_too_low(ocr.amount, invoice.amount) });
-    if (ocr.status !== "done" || !ocr.transactionRef) warnings.push({ code: "unreadable", message: PROOF_WARNINGS.unreadable() });
+    // PDF scanné (sans couche texte) : message dédié (« envoyez une capture d'écran »).
+    const readMessage = result.ocr.message ? `${result.ocr.message}.` : null;
+    if (ocr.status !== "done" || !ocr.transactionRef) warnings.push({ code: "unreadable", message: readMessage || PROOF_WARNINGS.unreadable() });
     return res.status(201).json({
       proofId: _id,
+      kind: result.kind === "pdf" ? "pdf" : "image",
+      mime: result.stored.mime,
       ocr: { status: ocr.status, transactionRef: ocr.transactionRef, amount: ocr.amount, operator: ocr.operator, recipientMatch: ocr.recipientMatch, warnings },
+      ...(readMessage ? { message: readMessage } : {}),
     });
   } catch (err) {
     return serverError(res, err);
@@ -354,7 +364,11 @@ router.get("/:offerId/proof/:proofId/image", auth, async (req, res) => {
     const buf = decryptBytes(proof.file, proof._id, "payment_proof");
     if (!buf) return res.status(503).json({ message: "Capture illisible pour le moment." });
     res.set("Cache-Control", "no-store");
-    return res.json({ image: `data:${proof.mime};base64,${buf.toString("base64")}`, mime: proof.mime });
+    if (proof.mime !== "application/pdf") return res.json({ kind: "image", image: `data:${proof.mime};base64,${buf.toString("base64")}`, mime: proof.mime });
+    // Reçu PDF : texte seulement (extrait à la volée, jamais stocké) ; les octets ne sont jamais renvoyés.
+    const view = await paymentOcr.pdfView(buf, { pool: "family" });
+    if (view.busy) return res.status(503).json({ message: "Lecture très demandée : réessayez dans un instant." });
+    return res.json({ ...view, mime: proof.mime });
   } catch (err) {
     return serverError(res, err);
   }
@@ -834,4 +848,5 @@ router.post("/:offerId/replacement", auth, async (req, res) => {
 module.exports = router;
 module.exports.trustCheckLimiter = trustCheckLimiter;
 module.exports.proofLimiter = proofLimiter;
+module.exports.proofIpLimiter = proofIpLimiter;
 module.exports.declareLimiter = declareLimiter;

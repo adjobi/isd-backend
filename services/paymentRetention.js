@@ -2,6 +2,7 @@
 //   - preuve famille jamais déclarée : supprimée 7 jours après l'envoi ;
 //   - preuve famille déclarée : supprimée 90 jours après la décision sur la facture
 //     (paiement, refus, annulation ; une facture supprimée libère aussitôt l'image) ;
+//   - relevé marchand (CSV / XLSX) : supprimé 90 jours après l'envoi (aussi par index TTL) ;
 //   - reçu chargé par l'équipe : supprimé 90 jours après le dernier rapprochement d'une de ses
 //     transactions, ou 90 jours après l'envoi si aucune n'a servi.
 // Appelé par le planificateur (services/calendar/scheduler.js), sous son verrou ; idempotent.
@@ -9,6 +10,7 @@ const Invoice = require("../models/Invoice");
 const PaymentProof = require("../models/PaymentProof");
 const PaymentReceipt = require("../models/PaymentReceipt");
 const ReceivedPayment = require("../models/ReceivedPayment");
+const MerchantStatement = require("../models/MerchantStatement");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ORPHAN_DAYS = 7;
@@ -76,6 +78,9 @@ async function purgePaymentImages(now = new Date()) {
   // 4. Noms d'expéditeurs lus (tiers) : effacés 90 jours après l'ajout au registre.
   const names = await ReceivedPayment.updateMany({ senderName: { $ne: null }, createdAt: { $lt: plus(now, -KEEP_DAYS) } }, { $set: { senderName: null } });
   result.senderNames = names?.modifiedCount || 0;
+  // 5. Relevés marchands échus (l'index TTL fait de même ; ceci garantit l'échéance sans lui).
+  const statements = await MerchantStatement.deleteMany({ deleteAfter: { $lte: now } });
+  result.statements = statements?.deletedCount || 0;
   return result;
 }
 

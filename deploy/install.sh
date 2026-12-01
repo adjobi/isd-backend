@@ -47,6 +47,10 @@ else
 DOMAIN=${DOMAIN}
 ACME_EMAIL=${ACME_EMAIL}
 ISD_MOBILE_MONEY_NUMBER=${ISD_NUMBER}
+# Noms de marchand ISD tels qu'affichés sur les reçus (ex. Wave « Marchand … »), séparés par des
+# virgules ; une entrée en chiffres = numéro marchand ISD. Sert à reconnaître ISD comme bénéficiaire ;
+# un reçu payeur n'est jamais validé automatiquement (attestation de l'équipe requise).
+ISD_MERCHANT_NAMES=
 WHATSAPP_ISD=${WHATSAPP_ISD}
 MONGO_PASSWORD=$(openssl rand -hex 24)
 JWT_SECRET=$(openssl rand -hex 64)
@@ -64,6 +68,13 @@ if ! grep -q '^IDENTITY_ENCRYPTION_KEY=' .env; then
   {
     echo "# Clé distincte pour les photos de vérification d'identité."
     echo "IDENTITY_ENCRYPTION_KEY=$(openssl rand -hex 32)"
+  } >> .env
+fi
+# Noms de marchand ISD sur les reçus (facultatif, ajouté vide aux installations existantes).
+if ! grep -q '^ISD_MERCHANT_NAMES=' .env; then
+  {
+    echo "# Noms de marchand ISD sur les reçus (Wave « Marchand … »), séparés par des virgules ; reconnaissance seulement, jamais de validation automatique d'un reçu payeur."
+    echo "ISD_MERCHANT_NAMES="
   } >> .env
 fi
 # Liste d'interdiction des comptes fermés (ajoutée aussi aux installations existantes).

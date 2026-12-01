@@ -26,9 +26,11 @@ const AdminLog = require("../models/AdminLog");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
 const payment = require("./payment");
-const { normalizeRef, isNearMatch, phoneMatches, localNumber, nameMatches } = require("./paymentParsers");
+const { normalizeRef, ocrEquivalent, isNearMatch, phoneMatches, localNumber, nameMatches } = require("./paymentParsers");
 
 const WINDOW_MS = 10 * 60 * 1000;
+// Trop-perçu au-delà duquel la validation n'est jamais automatique (erreur de saisie, montant d'un autre paiement…).
+const OVERPAY_AUTO_MAX = 1000;
 const SCAN_LIMIT = 500;
 
 const REASON_LABELS = {
@@ -47,6 +49,8 @@ const REASON_LABELS = {
   sender_unverified: "Expéditeur non vérifiable (nom ou numéro absent ou différent) : vérifiez",
   suspicious_receipt: "Reçu suspect (même image qu'une capture de famille ou reçu déjà chargé) : validation manuelle uniquement",
   ref_conflict: "Même identifiant déclaré par une autre famille",
+  large_overpayment: "Montant reçu nettement supérieur au montant dû : vérifiez avant de valider",
+  proof_inconsistent: "Reçu incohérent (date de la référence différente de la date du reçu) : possiblement modifié, à vérifier",
 };
 const reasonLabels = (codes) => (codes || []).map((code) => ({ code, label: REASON_LABELS[code] || code }));
 
@@ -85,8 +89,11 @@ function evaluate({ invoice, proof, proofReused, exact, nearMatches = [], partie
   const add = (r) => { if (!reasons.includes(r)) reasons.push(r); };
   const declared = normalizeRef(invoice.declaration?.transactionRef);
   if (!proof || proof.ocr?.status !== "done" || !proof.ocr?.transactionRef) add("proof_unreadable");
-  else if (normalizeRef(proof.ocr.transactionRef) !== declared) add("proof_ref_mismatch");
+  // Capture image lue par OCR : confusions connues tolérées (O/0, A/4, G/6…) ; PDF (texte natif) : strict.
+  else if (normalizeRef(proof.ocr.transactionRef) !== declared
+    && !(proof.mime !== "application/pdf" && ocrEquivalent(proof.ocr.transactionRef, declared))) add("proof_ref_mismatch");
   if (proof?.ocr?.recipientMatch === false) add("recipient_mismatch");
+  if (proof?.ocr?.inconsistent) add("proof_inconsistent");
   if (proofReused) add("proof_reused");
   if (parties.adminInvolved) add("self_involved");
   if (refConflict) add("ref_conflict");
@@ -98,6 +105,7 @@ function evaluate({ invoice, proof, proofReused, exact, nearMatches = [], partie
   if (exact.confidence !== "high") add("low_confidence");
   if (exact.operator !== invoice.declaration?.operator) add("operator_mismatch");
   if (!(exact.amount >= invoice.amount)) add("amount_too_low");
+  else if (exact.amount - invoice.amount > OVERPAY_AUTO_MAX) add("large_overpayment");
   const at = exact.receivedAt ? new Date(exact.receivedAt).getTime() : NaN;
   const from = new Date(invoice.createdAt || 0).getTime() - WINDOW_MS;
   const to = now.getTime() + WINDOW_MS;
@@ -111,6 +119,7 @@ function evaluate({ invoice, proof, proofReused, exact, nearMatches = [], partie
   if (sender === "mismatch") add("sender_mismatch");
   else if (sender === "unverified") add("sender_unverified");
   if (exact.suspicious) add("suspicious_receipt");
+  if (exact.inconsistent) add("proof_inconsistent");
   return reasons;
 }
 
@@ -177,13 +186,18 @@ async function finalize(invoiceId, io) {
       details: {
         reference: inv.reference, receivedPaymentId: idOf(inv.receivedPaymentId), proofId: idOf(inv.declaration?.proofId),
         overpaidBy: inv.overpaidBy || 0, registryCreatedBy: idOf(rp?.createdBy), registryConfirmedBy: idOf(rp?.confirmedBy), registrySource: rp?.source || null,
+        // Origine exacte de la preuve côté ISD : relevé (identifiant + empreinte) ou reçu attesté.
+        registryReceiptId: idOf(rp?.receiptId), registryStatementId: idOf(rp?.statementId), registryStatementSha256: rp?.statementSha256 || null,
+        registryVerifiedOnIsdAccount: rp?.verifiedOnIsdAccount?.by ? { by: idOf(rp.verifiedOnIsdAccount.by), at: rp.verifiedOnIsdAccount.at } : null,
       },
     });
   } catch (err) {
     console.error("journal admin payment_auto_validated", err.message);
   }
+  // Petit trop-perçu (≤ OVERPAY_AUTO_MAX) validé automatiquement : à VÉRIFIER, jamais un ordre de
+  // remboursement (seule une validation manuelle déclenche l'avis « à rembourser »).
   if (inv.overpaidBy > 0) {
-    await notifyAdmins("Trop-perçu à rembourser", `${payment.formatFCFA(inv.overpaidBy)} à rembourser · ${inv.reference}`, { offerId: inv.offerId, invoiceId: String(inv._id) });
+    await notifyAdmins("Trop-perçu à vérifier", `${payment.formatFCFA(inv.overpaidBy)} reçus en plus · ${inv.reference} (validation automatique)`, { offerId: inv.offerId, invoiceId: String(inv._id) });
   }
   return true;
 }
@@ -335,6 +349,12 @@ async function confirmManual(invoiceId, { by, io = null, now = new Date() } = {}
     }
   }
   const r = await settle(inv._id, { method: "manual", by, io, receivedPaymentId: rpId });
+  if (r.ok) {
+    const fresh = await Invoice.findById(inv._id).select("overpaidBy reference offerId").lean();
+    if (fresh?.overpaidBy > 0) {
+      await notifyAdmins("Trop-perçu à rembourser", `${payment.formatFCFA(fresh.overpaidBy)} à rembourser · ${fresh.reference}`, { offerId: fresh.offerId, invoiceId: String(inv._id) });
+    }
+  }
   if (!r.ok && claimedHere) {
     await Invoice.updateOne({ _id: inv._id, status: "submitted", receivedPaymentId: rpId }, { $set: { receivedPaymentId: null, overpaidBy: 0 } });
     await releaseReceived(rpId, inv._id, now);
@@ -359,5 +379,5 @@ async function resumeLocked({ io = null } = {}) {
 
 module.exports = {
   reconcileInvoice, reconcileReceived, reconcileRefPeers, confirmManual, senderCheck, settle, resumeLocked, evaluate, nearMatchesOf, proofReusedFor,
-  notifyAdmins, senderPhone, REASON_LABELS, reasonLabels, WARNINGS, WINDOW_MS,
+  notifyAdmins, senderPhone, REASON_LABELS, reasonLabels, WARNINGS, WINDOW_MS, OVERPAY_AUTO_MAX,
 };

@@ -9,8 +9,8 @@ const T = {
   orangeOut: "Transfert de 3000 FCFA vers le 0707070707 réussi le 01/12/2026 15:30. Frais: 0 FCFA. Nouveau solde: 12 500 FCFA. ID Trans: MP261201.1530.A12345. Orange Money",
   mtnIn: "MTN MoMo: Vous avez recu 3.000 FCFA de KOUAME JEAN (2250505123456) le 2026-12-01 15:30:12. Solde: 20.000 FCFA. ID de transaction: 9876543210.",
   moovIn: "Moov Money: Depot recu de XOF 3000 du 01 02 03 04 05 le 01/12/26 a 15h30. Ref: MOV2612011530ABC. Nouveau solde: XOF 8000",
-  waveOut: "Transfert envoyé\n-3 000F\nÀ ISD SERVICES\n+225 07 07 07 07 07\n1 décembre 2026 à 15:30\nID de transaction\nT_4KQ8ZP2M7XWD\nFrais 0F\nWave",
-  waveIn: "Wave\nTransfert reçu\n+3 000F\nDe Aya Kouassi\n07 •• •• •• 12\n1 déc. 2026, 15:30\nID de transaction T_9HG2KD7Q1ZXA",
+  waveOut: "Transfert envoyé\n-3 000F\nÀ ISD SERVICES\n+225 07 07 07 07 07\n1 décembre 2026 à 15:30\nID de transaction\nT_4KQ8ZP2M7XWD3RN5\nFrais 0F\nWave",
+  waveIn: "Wave\nTransfert reçu\n+3 000F\nDe Aya Kouassi\n07 •• •• •• 12\n1 déc. 2026, 15:30\nID de transaction T_9HG2KD7Q1ZXA4MP7",
   history: "Orange Money\nVous avez reçu 3 000 FCFA du 0707123412 le 01/12/2026 15:30. Ref: CI261201.1530.B67890\n"
     + "Vous avez reçu 5.000 FCFA du 0505998877 le 01/12/2026 16:02. Nouveau solde: 23 500 FCFA. Ref: CI261201.1602.C11111\n"
     + "Vous avez reçu 2 000 F du 0101010101 le 30/11/2026 09:15. Ref: CI261130.0915.D22222",
@@ -63,7 +63,7 @@ describe("Parseurs Mobile Money — SMS et écrans", () => {
     const out = one(T.waveOut);
     assert.equal(out.operator, "wave");
     assert.equal(out.direction, "out");
-    assert.equal(out.transactionRef, "T_4KQ8ZP2M7XWD");
+    assert.equal(out.transactionRef, "T_4KQ8ZP2M7XWD3RN5");
     assert.equal(out.amount, 3000);
     assert.equal(iso(out.receivedAt), "2026-12-01T15:30:00.000Z");
     const inc = one(T.waveIn);

@@ -40,13 +40,54 @@ function detectOperator(text) {
 // ---------- Identifiant de transaction ----------
 // Libellés reconnus devant l'identifiant (texte sans accents).
 const REF_LABEL = /(?:id\s*(?:de\s*(?:la\s*)?)?transaction|transaction\s*id|financial\s*transaction\s*id|id\s*trans(?:action)?\b|txn\s*id|trans\s*id|n[°o]\s*(?:de\s*)?transaction|numero\s*de\s*transaction|ref(?:erence)?(?:\s*(?:de\s*)?transaction)?)\s*[:#.]?\s*\n?\s*([A-Za-z0-9][A-Za-z0-9._-]{3,45})/gi;
-// Format attendu par opérateur (au-delà : confiance faible, l'équipe confirme).
+// Format EXACT de l'identifiant par opérateur (au-delà : confiance faible, l'équipe confirme).
+// Liste extensible : ajouter ici les formats exacts relevés sur de vrais reçus (MTN, Moov…).
+//   wave   : « ID de la Transaction Wave » : T_ + 16 caractères (majuscules, chiffres) ;
+//   orange : paiement marchand MERCHPAY « MP » + AAMMJJ.HHMM.lettre+5 chiffres ; les transferts
+//            (SMS) gardent le même gabarit avec un autre préfixe de 2 lettres (« CI… »).
 const REF_FORMATS = {
-  wave: /^T_?[A-Z0-9]{8,30}$/,
-  orange: /^[A-Z]{2}\d{6}\.\d{4}\.[A-Z0-9]{4,10}$|^[A-Z0-9]{8,30}$/,
-  mtn: /^\d{8,14}$/,
-  moov: /^[A-Z0-9]{8,30}$/,
+  wave: [/^T_[A-Z0-9]{16}$/],
+  orange: [/^MP\d{6}\.\d{4}\.[A-Z]\d{5}$/, /^[A-Z]{2}\d{6}\.\d{4}\.[A-Z]\d{5}$/],
+  mtn: [/^\d{8,14}$/],
+  moov: [/^[A-Z0-9]{8,30}$/],
 };
+// MTN / Moov : format exact inconnu ; derrière un libellé explicite (« Référence », « ID de transaction »,
+// « Transaction ID ») d'un reçu structuré, une référence alphanumérique de 6 à 40 caractères est admise.
+const LABELED_REF_GENERIC = { mtn: /^[A-Z0-9][A-Z0-9._-]{5,39}$/, moov: /^[A-Z0-9][A-Z0-9._-]{5,39}$/ };
+function refFormatOk(operator, ref, { labeled = false } = {}) {
+  const value = normalizeRef(ref);
+  if (!operator || !value) return false;
+  if ((REF_FORMATS[operator] || []).some((re) => re.test(value))) return true;
+  return !!(labeled && LABELED_REF_GENERIC[operator] && LABELED_REF_GENERIC[operator].test(value) && /\d/.test(value));
+}
+// Opérateur déduit d'un identifiant au format exact (reçu sans nom d'opérateur, ex. PDF Orange MERCHPAY).
+const STRICT_FORMATS = { wave: /^T_[A-Z0-9]{16}$/, orange: /^MP\d{6}\.\d{4}\.[A-Z]\d{5}$/ };
+function operatorFromRef(ref) {
+  const value = normalizeRef(ref);
+  const found = Object.keys(STRICT_FORMATS).filter((op) => STRICT_FORMATS[op].test(value));
+  return found.length === 1 ? found[0] : null;
+}
+// Identifiants au format exact présents n'importe où dans le texte (prioritaires sur les libellés).
+// Wave : l'OCR rend parfois « T_ » par « T » suivi d'une espace ou d'un tiret.
+const STRICT_ANYWHERE = [
+  { op: "wave", re: /(?<![A-Za-z0-9])T([_ -]?)([A-Z0-9]{16})(?![A-Za-z0-9])/g, build: (m) => `T_${m[2]}` },
+  { op: "orange", re: /(?<![A-Za-z0-9])([A-Z]{2}\d{6}\.\d{4}\.[A-Z]\d{5})(?![A-Za-z0-9])/g, build: (m) => m[1] },
+];
+function findStrictRefs(text, operator = null) {
+  const out = [];
+  for (const { op, re, build } of STRICT_ANYWHERE) {
+    if (operator && operator !== op) continue;
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      const value = build(m);
+      // Wave sans « _ » lu : au moins un chiffre et une lettre (jamais un mot ou un simple nombre).
+      if (op === "wave" && m[1] !== "_" && !(/\d/.test(value.slice(2)) && /[A-Z]/.test(value.slice(2)))) continue;
+      if (refFormatOk(op, value)) out.push({ value, index: m.index, operator: op });
+    }
+  }
+  return out.sort((a, b) => a.index - b.index);
+}
 function findRefs(text) {
   const out = [];
   REF_LABEL.lastIndex = 0;
@@ -92,13 +133,19 @@ const MONTHS = {
   mai: 5, may: 5, juin: 6, jun: 6, juillet: 7, juil: 7, jul: 7, aout: 8, aug: 8, septembre: 9, sept: 9, sep: 9,
   octobre: 10, oct: 10, novembre: 11, nov: 11, decembre: 12, dec: 12,
 };
-const TIME = "(?:\\s*(?:a|,|-|le)?\\s*(\\d{1,2})\\s?[:hH]\\s?(\\d{2})(?:\\s?:\\s?(\\d{2}))?)?";
+// Heure facultative, au format 24 h ou 12 h (« 7:54 PM », Wave).
+const TIME = "(?:\\s*(?:a|,|-|le)?\\s*(\\d{1,2})\\s?[:hH]\\s?(\\d{2})(?:\\s?:\\s?(\\d{2}))?(?:\\s?([aApP])\\.?\\s?[mM]\\b\\.?)?)?";
 const DATE_NUMERIC = new RegExp(`\\b(\\d{1,2})[/.-](\\d{1,2})[/.-](\\d{4}|\\d{2})\\b${TIME}`, "gi");
 const DATE_ISO = new RegExp(`\\b(\\d{4})-(\\d{2})-(\\d{2})(?:T|\\s)?${TIME}`, "gi");
 const DATE_WORDS = new RegExp(`\\b(\\d{1,2})(?:er)?\\s+(${Object.keys(MONTHS).join("|")})\\.?,?\\s+(\\d{4})${TIME}`, "gi");
 
-function buildDate(y, mo, d, h, mi, s) {
+function buildDate(y, mo, d, h, mi, s, ampm) {
   const year = y < 100 ? 2000 + y : y;
+  if (ampm && h !== undefined && !Number.isNaN(h)) {
+    if (h < 1 || h > 12) return null;
+    const pm = /p/i.test(ampm);
+    h = (h % 12) + (pm ? 12 : 0);
+  }
   if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
   const hasTime = h !== undefined && h !== null && !Number.isNaN(h);
   if (hasTime && (h > 23 || mi > 59 || (s || 0) > 59)) return null;
@@ -113,11 +160,11 @@ function findDates(text) {
   const push = (r, index) => { if (r) out.push({ ...r, index }); };
   let m;
   DATE_ISO.lastIndex = 0;
-  while ((m = DATE_ISO.exec(text))) push(buildDate(n(m[1]), n(m[2]), n(m[3]), n(m[4]), n(m[5]), n(m[6])), m.index);
+  while ((m = DATE_ISO.exec(text))) push(buildDate(n(m[1]), n(m[2]), n(m[3]), n(m[4]), n(m[5]), n(m[6]), m[7]), m.index);
   DATE_NUMERIC.lastIndex = 0;
-  while ((m = DATE_NUMERIC.exec(text))) push(buildDate(n(m[3]), n(m[2]), n(m[1]), n(m[4]), n(m[5]), n(m[6])), m.index);
+  while ((m = DATE_NUMERIC.exec(text))) push(buildDate(n(m[3]), n(m[2]), n(m[1]), n(m[4]), n(m[5]), n(m[6]), m[7]), m.index);
   DATE_WORDS.lastIndex = 0;
-  while ((m = DATE_WORDS.exec(text.toLowerCase()))) push(buildDate(n(m[3]), MONTHS[m[2]], n(m[1]), n(m[4]), n(m[5]), n(m[6])), m.index);
+  while ((m = DATE_WORDS.exec(text.toLowerCase()))) push(buildDate(n(m[3]), MONTHS[m[2]], n(m[1]), n(m[4]), n(m[5]), n(m[6]), m[7]), m.index);
   return out.sort((a, b) => a.index - b.index);
 }
 
@@ -232,7 +279,275 @@ function splitBlocks(text) {
   return blocks;
 }
 
-// ---------- Une transaction ----------
+// ---------- Montant isolé (valeur d'un libellé, cellule de relevé) ----------
+// « 4.000F », « 875 FCFA », « 3 000 », « 3.362,72F », « -1 500 », « (2 000) ». Partie décimale
+// tronquée (FCFA entier, jamais arrondie à la hausse). null si illisible ou ambigu.
+function parseAmountValue(raw) {
+  if (typeof raw === "number") return Number.isFinite(raw) && Math.abs(raw) <= 100000000 ? Math.trunc(raw) : null;
+  const str = String(raw ?? "").replace(/[   ']/g, " ").trim();
+  if (!/\d/.test(str) || str.length > 40) return null;
+  const negative = /^\(.*\)$/.test(str) || /^\s*-/.test(str) || /-\s*$/.test(str);
+  let t = str.replace(/[^\d.,\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (/^\d{1,3}(?: \d{3})+(?:[.,]\d{1,2})?$/.test(t)) t = t.replace(/ /g, "");
+  if (/\s/.test(t)) return null; // plusieurs nombres
+  const m = /^(\d+(?:([.,])\d{3})*)(?:([.,])(\d{1,2}))?$/.exec(t);
+  if (!m) return null;
+  if (m[2] && m[3] && m[2] === m[3]) return null; // « 1.000.5 »
+  if (m[2] && m[1].split(m[2]).slice(1).some((g) => g.length !== 3)) return null;
+  const value = Number(m[1].replace(/[.,]/g, ""));
+  if (!Number.isSafeInteger(value) || value > 100000000) return null;
+  return negative ? -value : value;
+}
+
+// ---------- Destinataire ISD (numéro Mobile Money, comptes marchands) ----------
+// ISD_MERCHANT_NAMES (facultatif) : noms de marchand ISD tels qu'affichés sur les reçus (Wave
+// « Marchand … »), séparés par des virgules ; une entrée en chiffres est un numéro marchand ISD.
+const normalizeMerchant = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+function merchantIdentity(raw = process.env.ISD_MERCHANT_NAMES) {
+  const names = [];
+  const numbers = [];
+  for (const part of String(raw || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 20)) {
+    const num = /^[+\d\s.]+$/.test(part) ? localNumber(part) : null;
+    if (num) numbers.push(num);
+    else {
+      const name = normalizeMerchant(part);
+      if (name.length >= 2) names.push(name);
+    }
+  }
+  return { names, numbers };
+}
+// true (ISD), false (clairement un autre destinataire), null (inconnu : rien de comparable).
+// Nom : égalité STRICTE du nom normalisé (jamais une sous-chaîne : « ISD Services Fraude » ≠ « ISD
+// Services »). Numéro masqué (« 07 •• •• •• 07 ») : jamais une preuve, donc ni true ni false.
+function recipientCheck({ phone = null, name = null } = {}, { isdNumber = null, merchant = merchantIdentity() } = {}) {
+  const results = [];
+  if (phone && !phone.masked) {
+    const targets = [localNumber(isdNumber), ...merchant.numbers].filter(Boolean);
+    if (targets.length) results.push(targets.some((t) => phoneMatches(phone, t) === true));
+  }
+  if (name && merchant.names.length) {
+    const read = normalizeMerchant(name);
+    if (read) results.push(merchant.names.includes(read));
+  }
+  if (results.includes(false)) return false;
+  if (results.includes(true)) return true;
+  return null;
+}
+
+// ---------- Reçu structuré « libellé : valeur » (Wave, Orange MERCHPAY, MTN, Moov ; écrans et PDF) ----------
+// Une ligne commence par un libellé connu ; la valeur suit sur la même ligne ou sur la ligne suivante.
+// Les lignes sans libellé connu (détails de facture d'électricité, messages…) sont ignorées : seule
+// la ligne « Montant » principale donne le montant, seul l'identifiant de l'opérateur est retenu.
+const LINE_LABELS = [
+  ["section_recipient", /^details? (?:du |de la |de l')?(?:beneficiaire|destinataire|marchand)|^(?:beneficiary|recipient) details/],
+  ["section_sender", /^details? (?:de l'|du |de la )?(?:expediteur|payeur|emetteur)|^sender details/],
+  ["section_other", /^details? (?:de la transaction|du compte|du paiement)|^transaction details|^account details|^details$|^apercu$/],
+  ["ignore", /^(?:numero de compteur|code de recharge|quantite d'energie|cout de l'energie|message|tva|reglement dette|prime fixe|en partenariat)/],
+  ["ref_wave", /^id de la transaction wave/],
+  ["ref_id", /^(?:id|identifiant|numero|n°|no) (?:de )?(?:la )?transaction|^(?:financial )?transaction id|^txn id|^trans id|^id trans(?:action)?|^transaction ref(?:erence)?/],
+  ["ref_other", /^reference de (?:la )?transaction|^reference (?:externe|marchand|client)/],
+  ["ref", /^reference|^ref\.?/],
+  ["amount_alt", /^montant du transfert|^montant total|^total/],
+  ["amount", /^montant(?: transfere| paye| envoye| recu| de la transaction)?|^amount(?: sent| paid| received)?/],
+  ["fees", /^frais|^fees?|^commission/],
+  ["balance", /^(?:nouveau )?solde|^balance/],
+  ["recipient_number", /^(?:numero|telephone|tel) (?:du |de la |de l')?(?:beneficiaire|destinataire|marchand)/],
+  ["sender_number", /^(?:numero|telephone|tel) (?:du |de la |de l')?(?:expediteur|payeur|emetteur|acheteur)/],
+  ["merchant", /^marchand|^merchant|^commercant/],
+  ["recipient", /^beneficiaire|^destinataire|^recipient|^receiver|^payee/],
+  ["sender", /^expediteur|^acheteur|^payeur|^emetteur|^sender|^payer/],
+  ["number", /^numero(?: de telephone)?|^telephone|^phone(?: number)?|^tel/],
+  ["name", /^nom|^name/],
+  ["datetime", /^date et heure|^date ?\/ ?heure|^date (?:de (?:la )?)?(?:transaction|paiement|operation)|^transaction date|^date/],
+  ["time", /^heure|^time/],
+  ["status", /^statut|^status|^etat/],
+  ["type", /^type de (?:transaction|service|paiement|operation)|^transaction type|^type|^service/],
+  ["account", /^compte|^account/],
+];
+const LABEL_CATEGORY = {
+  ref_wave: "ref", ref_id: "ref", ref: "ref", amount: "amount", amount_alt: "amount", recipient_number: "recipient", merchant: "recipient",
+  recipient: "recipient", sender_number: "sender", sender: "sender", datetime: "date", time: "date", status: "status", type: "type", fees: "fees",
+};
+function lineLabel(line) {
+  const low = line.toLowerCase();
+  for (const [key, re] of LINE_LABELS) {
+    const m = re.exec(low);
+    if (m && (low.length === m[0].length || /[\s:\-–]/.test(low[m[0].length]))) {
+      return { key, value: line.slice(m[0].length).replace(/^[\s:\-–]+/, "").trim() };
+    }
+  }
+  return null;
+}
+const PHONE_ONLY = /^[+\d\s.•xX()]{8,22}$/;
+// Partie (expéditeur, bénéficiaire) : numéro (complet ou masqué) et / ou nom.
+function readParty(value) {
+  const phone = findPhones(value)[0] || null;
+  const name = value.replace(/(?:\+|00)?\s?(?:225[\s.]?)?(?:\d[\s.•xX]*){6,}/g, " ").replace(/[^A-Za-z'.\s-]/g, " ").replace(/\s+/g, " ").trim();
+  return { phone, name: /[A-Za-z]{2}/.test(name) ? name.slice(0, 60) : null };
+}
+const STATUS_OK = /effectue|reussi|succes|success|complete|termine|valide|approuve|^ok\b/i;
+const STATUS_FAILED = /echec|echoue|fail|annule|cancel|rejete|refuse|en attente|pending|expire|en cours/i;
+const TYPE_MERCHANT = /paiement|payment|merchpay|marchand|merchant|achat/i;
+const PAYER_TEXT = /vous avez (?:paye|effectue un paiement|regle)|you (?:have )?paid/i;
+const TIME_ONLY = /(\d{1,2})\s?[:hH]\s?(\d{2})(?:\s?:\s?(\d{2}))?(?:\s?([aApP])\.?\s?[mM]\b)?/;
+
+// Référence Orange « XXAAMMJJ.HHMM.… » : date et heure incluses, à comparer au champ Date.
+// Renvoie true si elles divergent (reçu probablement modifié), false sinon (ou rien à comparer).
+function refDateInconsistent(ref, date, hasTime) {
+  const m = /^[A-Z]{2}(\d{2})(\d{2})(\d{2})\.(\d{2})(\d{2})\./.exec(String(ref || ""));
+  if (!m || !date) return false;
+  const embedded = Date.UTC(2000 + Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]));
+  if (Number.isNaN(embedded)) return true;
+  if (!hasTime) return dayOf(embedded) !== dayOf(new Date(date).getTime());
+  return Math.abs(embedded - new Date(date).getTime()) > 60 * 1000;
+}
+const dayOf = (t) => Math.floor(t / 86400000);
+
+function parseStructured(text, { operatorHint = null, isdNumber = null, merchant = merchantIdentity() } = {}) {
+  const items = text.split("\n").map((l) => l.trim()).filter(Boolean).map((line) => ({ line, label: lineLabel(line) }));
+  const cats = new Set(items.map((i) => i.label && LABEL_CATEGORY[i.label.key]).filter(Boolean));
+  if (!cats.has("amount") || cats.size < 3) return null;
+
+  const refs = [];
+  const amounts = { main: [], alt: [] };
+  const parties = { recipient: { phone: null, name: null }, sender: { phone: null, name: null } };
+  let merchantName = null;
+  let dateValue = null;
+  let timeValue = null;
+  let status = null;
+  let type = null;
+  let section = null;
+  const setParty = (who, party) => {
+    if (party.phone && !parties[who].phone) parties[who].phone = party.phone;
+    if (party.name && !parties[who].name) parties[who].name = party.name;
+  };
+  for (let i = 0; i < items.length; i += 1) {
+    const { label } = items[i];
+    if (!label) continue;
+    const { key } = label;
+    if (key === "section_recipient") { section = "recipient"; continue; }
+    if (key === "section_sender") { section = "sender"; continue; }
+    if (key === "section_other") { section = null; continue; }
+    if (key === "ignore") continue;
+    let { value } = label;
+    const next = items[i + 1];
+    if (!value && next && !next.label) { value = next.line; i += 1; }
+    // Nom puis numéro sur la ligne suivante (Wave « Acheteur »).
+    const withPhoneBelow = () => {
+      const after = items[i + 1];
+      if (!findPhones(value).length && after && !after.label && PHONE_ONLY.test(after.line) && findPhones(after.line).length) { value = `${value} ${after.line}`; i += 1; }
+    };
+    switch (key) {
+      case "ref_wave": case "ref_id": case "ref": {
+        // Parasites de lecture (« ~~ », « | ») ignorés : premier mot ayant la forme d'un identifiant.
+        const kind = key === "ref_wave" ? "wave" : key === "ref_id" ? "id" : "reference";
+        const clean = value.replace(/[^A-Za-z0-9._\s-]/g, " ").trim();
+        const compact = normalizeRef(clean);
+        const tokens = [compact, ...clean.split(/\s+/).map((w) => normalizeRef(w).replace(/[._-]+$/, ""))];
+        const token = tokens.find((w) => REF_SHAPE.test(w) && (/\d/.test(w) || (kind === "wave" && STRICT_FORMATS.wave.test(w))));
+        if (token) refs.push({ value: token, kind });
+        break;
+      }
+      case "amount": case "amount_alt": {
+        const v = parseAmountValue(value);
+        if (v != null && v > 0) amounts[key === "amount" ? "main" : "alt"].push(v);
+        break;
+      }
+      case "merchant": withPhoneBelow(); { const p = readParty(value); merchantName = merchantName || p.name; setParty("recipient", p); } break;
+      case "recipient": case "recipient_number": withPhoneBelow(); setParty("recipient", readParty(value)); break;
+      case "sender": case "sender_number": withPhoneBelow(); setParty("sender", readParty(value)); break;
+      case "number": case "name": if (section) setParty(section, readParty(value)); break;
+      case "datetime": if (!dateValue) dateValue = value; break;
+      case "time": if (!timeValue) timeValue = value; break;
+      case "status": if (!status) status = STATUS_FAILED.test(value) ? "failed" : STATUS_OK.test(value) ? "ok" : null; break;
+      case "type": if (!type) type = value; break;
+      default: break;
+    }
+  }
+
+  // Opérateur : nom lu, sinon déduit d'un identifiant au format exact.
+  const strict = findStrictRefs(text);
+  let operator = detectOperator(text) || operatorFromRef(strict[0]?.value || refs[0]?.value);
+  let opConfidence = operator ? "high" : "low";
+  if (operatorHint && OPERATORS.includes(operatorHint)) {
+    if (operator && operator !== operatorHint) opConfidence = "low";
+    else { operator = operatorHint; opConfidence = "high"; }
+  }
+
+  // Identifiant : format exact n'importe où, sinon libellé explicite (Wave : « ID de la Transaction
+  // Wave » ; Orange : « Référence » ; autres : « ID de transaction » puis « Référence »).
+  let ref = null;
+  let refConfidence = "low";
+  const strictOwn = [...new Set(strict.filter((r) => !operator || r.operator === operator).map((r) => r.value))];
+  if (strictOwn.length) {
+    ref = strictOwn[0];
+    refConfidence = strictOwn.length === 1 ? "high" : "low";
+  } else {
+    const order = operator === "wave" ? ["wave", "id"] : operator === "orange" ? ["reference", "id"] : ["id", "wave", "reference"];
+    for (const kind of order) {
+      const list = [...new Set(refs.filter((r) => r.kind === kind).map((r) => r.value))];
+      if (!list.length) continue;
+      ref = list[0];
+      refConfidence = list.length === 1 && refFormatOk(operator, ref, { labeled: true }) ? "high" : "low";
+      break;
+    }
+  }
+
+  const amount = amounts.main[0] ?? amounts.alt[0] ?? null;
+  const amountConfidence = amounts.main.length && new Set(amounts.main).size === 1 && amounts.alt.every((a) => a === amounts.main[0]) ? "high" : "low";
+
+  let date = dateValue ? findDates(dateValue)[0] || null : null;
+  if (date && !date.hasTime && timeValue) {
+    const t = TIME_ONLY.exec(timeValue);
+    if (t) {
+      const d = new Date(date.date);
+      const withTime = buildDate(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), Number(t[1]), Number(t[2]), t[3] ? Number(t[3]) : 0, t[4]);
+      if (withTime) date = withTime;
+    }
+  }
+
+  const inconsistent = !!(ref && date && refDateInconsistent(ref, date.date, date.hasTime));
+  const merchantPayment = !!merchantName || /merchpay/i.test(text) || (type ? TYPE_MERCHANT.test(type) : false);
+  // Reçu PAYEUR : section acheteur / expéditeur / payeur, ou « vous avez payé ». (Un bénéficiaire
+  // reconnu par recipientCheck en fait aussi un reçu payeur, voir plus bas.)
+  const payerSide = !!(parties.sender.phone || parties.sender.name) || items.some((i) => i.label && ["sender", "sender_number", "section_sender"].includes(i.label.key)) || PAYER_TEXT.test(text);
+  const recipientMatch = recipientCheck({ phone: parties.recipient.phone, name: parties.recipient.name || merchantName }, { isdNumber, merchant });
+  // Sens vu d'ISD : entrant si le bénéficiaire est ISD (reçu payeur ou reçu du compte ISD) ou si le
+  // reçu dit explicitement « reçu » ; sinon sortant (reçu d'un payeur vers quelqu'un d'autre).
+  const cleaned = text.replace(/recu de (?:la )?(?:transaction|paiement)/gi, " ");
+  const direction = recipientMatch === true ? "in" : recipientMatch === false ? "out" : (detectDirection(cleaned) === "in" ? "in" : "out");
+  const fields = {
+    operator: { value: operator, confidence: operator ? opConfidence : "low" },
+    transactionRef: { value: ref, confidence: ref ? refConfidence : "low" },
+    amount: { value: amount, confidence: amount != null ? amountConfidence : "low" },
+    receivedAt: { value: date ? date.date : null, confidence: date && date.hasTime ? "high" : "low" },
+  };
+  // Reçu structuré : « high » seulement si le bénéficiaire est ISD (recipientMatch === true).
+  const confidence = direction === "in" && recipientMatch === true && status !== "failed" && !inconsistent
+    && ["operator", "transactionRef", "amount", "receivedAt"].every((k) => fields[k].value != null && fields[k].confidence === "high") ? "high" : "low";
+  const sender = parties.sender;
+  return {
+    operator: fields.operator.value,
+    transactionRef: ref,
+    amount,
+    receivedAt: fields.receivedAt.value,
+    direction,
+    recipientMatch,
+    counterparty: sender.phone,
+    senderMasked: [maskPhone(sender.phone), maskName(sender.name)].filter(Boolean).join(" · ") || null,
+    senderName: sender.name ? normalizeName(sender.name).slice(0, 60) || null : null,
+    receivedDateOnly: !!(date && !date.hasTime),
+    structured: true,
+    merchantPayment,
+    payerReceipt: payerSide || recipientMatch === true,
+    status,
+    inconsistent,
+    confidence,
+    fields,
+  };
+}
+
+// ---------- Une transaction (SMS, écran d'historique) ----------
 // isdNumber : numéro ISD ; un destinataire lu différent rend la transaction douteuse (confiance faible).
 function parseBlock(block, { operatorHint = null, fallbackOperator = null, isdNumber = null } = {}) {
   const fields = {};
@@ -246,11 +561,13 @@ function parseBlock(block, { operatorHint = null, fallbackOperator = null, isdNu
   }
   fields.operator = { value: operator, confidence: operator ? opConfidence : "low" };
 
-  const refs = findRefs(block);
+  // Identifiant au format exact de l'opérateur, sinon derrière un libellé.
+  const strictRefs = findStrictRefs(block, operator);
+  const refs = strictRefs.length ? strictRefs : findRefs(block);
   const ref = refs[0] || null;
   const distinctRefs = new Set(refs.map((r) => r.value));
   let refConfidence = ref && distinctRefs.size === 1 ? "high" : "low";
-  if (ref && operator && REF_FORMATS[operator] && !REF_FORMATS[operator].test(ref.value)) refConfidence = "low";
+  if (ref && operator && REF_FORMATS[operator] && !refFormatOk(operator, ref.value)) refConfidence = "low";
   fields.transactionRef = { value: ref ? ref.value : null, confidence: ref ? refConfidence : "low" };
 
   const amounts = findAmounts(block);
@@ -268,7 +585,8 @@ function parseBlock(block, { operatorHint = null, fallbackOperator = null, isdNu
   const name = findName(block);
 
   const recipient = findRecipient(block);
-  const recipientMatch = recipient && localNumber(isdNumber) ? phoneMatches(recipient, isdNumber) : null;
+  // Numéro masqué : jamais une preuve du destinataire (null).
+  const recipientMatch = recipient && !recipient.masked && localNumber(isdNumber) ? phoneMatches(recipient, isdNumber) : null;
   // Confiance haute : tous les champs nets, paiement ENTRANT, et aucun autre destinataire lu.
   const confidence = direction === "in" && recipientMatch !== false
     && ["operator", "transactionRef", "amount", "receivedAt"].every((k) => fields[k].value != null && fields[k].confidence === "high") ? "high" : "low";
@@ -285,14 +603,22 @@ function parseBlock(block, { operatorHint = null, fallbackOperator = null, isdNu
     senderMasked: [maskPhone(phone), maskName(name)].filter(Boolean).join(" · ") || null,
     senderName: name ? normalizeName(name).slice(0, 60) || null : null,
     receivedDateOnly: !!(date && !date.hasTime),
+    structured: false,
+    merchantPayment: false,
+    payerReceipt: PAYER_TEXT.test(block),
+    status: null,
+    inconsistent: false,
     confidence,
     fields,
   };
 }
 
 // Toutes les transactions lues dans un texte. `operatorHint` : opérateur choisi par l'équipe.
-function parseTransactions(raw, { operatorHint = null, isdNumber = null } = {}) {
+// Un reçu structuré (« libellé : valeur ») est UNE transaction ; sinon découpage des SMS / historique.
+function parseTransactions(raw, { operatorHint = null, isdNumber = null, merchantNames } = {}) {
   const text = normalizeText(raw);
+  const structured = parseStructured(text, { operatorHint, isdNumber, merchant: merchantIdentity(merchantNames) });
+  if (structured) return structured.transactionRef || structured.amount ? [structured] : [];
   const fallbackOperator = detectOperator(text);
   return splitBlocks(text)
     .map((block) => parseBlock(block, { operatorHint, fallbackOperator, isdNumber }))
@@ -301,21 +627,25 @@ function parseTransactions(raw, { operatorHint = null, isdNumber = null } = {}) 
 
 // Capture de la famille (paiement envoyé) : identifiant, montant, opérateur et destinataire.
 // recipientMatch : true (numéro ISD lu), false (autre destinataire lu), null (indéterminé).
-function analyzeFamilyProof(raw, { isdNumber = null } = {}) {
+function analyzeFamilyProof(raw, { isdNumber = null, merchantNames } = {}) {
   const text = normalizeText(raw);
-  const txs = parseTransactions(raw);
+  const txs = parseTransactions(raw, { isdNumber, merchantNames });
   const tx = txs.find((t) => t.transactionRef && t.direction !== "in") || txs.find((t) => t.transactionRef) || txs[0] || null;
   let recipientMatch = null;
-  if (localNumber(isdNumber)) {
+  // Reçu structuré (paiement marchand, reçu PDF) : bénéficiaire lu dans son champ ; null si inconnu.
+  if (tx?.structured) recipientMatch = tx.recipientMatch;
+  else if (localNumber(isdNumber)) {
     const phones = findPhones(text);
-    if (phones.some((p) => phoneMatches(p, isdNumber) === true)) recipientMatch = true;
-    else if (tx?.counterparty && tx.direction !== "in") recipientMatch = phoneMatches(tx.counterparty, isdNumber);
+    // Numéros masqués exclus : seul un numéro complet peut confirmer (ou contredire) le destinataire.
+    if (phones.some((p) => !p.masked && phoneMatches(p, isdNumber) === true)) recipientMatch = true;
+    else if (tx?.counterparty && !tx.counterparty.masked && tx.direction !== "in") recipientMatch = phoneMatches(tx.counterparty, isdNumber);
   }
   return {
     transactionRef: tx?.transactionRef || null,
     amount: tx?.amount ?? null,
     operator: tx?.operator || null,
     recipientMatch,
+    inconsistent: !!tx?.inconsistent,
     found: !!tx,
   };
 }
@@ -340,8 +670,21 @@ function isNearMatch(a, b) {
   return diff === 1;
 }
 
+// Lecture OCR équivalente : même longueur, et chaque caractère différent est une confusion OCR
+// connue (paire de CONFUSABLE), quel qu'en soit le nombre. Sert UNIQUEMENT à corroborer la capture de
+// la famille avec l'identifiant qu'elle a saisi ; le rapprochement avec le registre reste exact.
+function ocrEquivalent(a, b) {
+  const x = normalizeRef(a);
+  const y = normalizeRef(b);
+  if (!x || x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i += 1) if (x[i] !== y[i] && !confusable(x[i], y[i])) return false;
+  return true;
+}
+
 module.exports = {
-  OPERATORS, REF_FORMATS, normalizeText, normalizeRef, detectOperator, findRefs, findAmounts, findDates, findPhones,
+  ocrEquivalent,
+  OPERATORS, REF_FORMATS, refFormatOk, operatorFromRef, findStrictRefs, parseAmountValue, merchantIdentity, recipientCheck,
+  parseStructured, refDateInconsistent, lineLabel, normalizeText, normalizeRef, detectOperator, findRefs, findAmounts, findDates, findPhones,
   phoneMatches, findRecipient, maskPhone, normalizeName, nameMatches, maskName, localNumber, detectDirection, splitBlocks, parseBlock, parseTransactions,
   analyzeFamilyProof, isNearMatch,
 };

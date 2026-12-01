@@ -409,10 +409,11 @@ describe("Relances de l'assistante", () => {
       logs.add(key);
     });
   });
-  const setupTick = (sessions, offers) => {
+  const setupTick = (sessions, offers, boost = []) => {
     mock.method(ChatSession, "find", () => q(sessions));
     mock.method(ChatSession, "updateOne", async () => ({}));
-    mock.method(Offer, "find", () => q(offers));
+    // Deux requêtes : offres des discussions (par _id) et offres sans candidature (par statut).
+    mock.method(Offer, "find", (filter) => q(filter.status ? boost : offers));
     mock.method(Invoice, "find", () => q([]));
     mock.method(Contract, "find", () => q([]));
     const created = [];
@@ -477,6 +478,32 @@ describe("Relances de l'assistante", () => {
     const r = await scheduler.tick(null, now, { force: true });
     assert.equal(r.sent, 1);
     assert.equal(created[0].visibleTo, "provider");
+  });
+
+  test("offre sans candidature depuis 48 h : la famille est relancée une seule fois", async () => {
+    const offer = { _id: OFFER_ID, family: FAMILY_ID };
+    const { notifs } = setupTick([], [], [offer]);
+    const r1 = await scheduler.tick(null, now, { force: true });
+    assert.equal(r1.boosted, 1);
+    assert.equal(notifs.mock.callCount(), 1);
+    const n = notifs.mock.calls[0].arguments[0];
+    assert.equal(n.userId, FAMILY_ID);
+    assert.equal(n.metadata.offerId, OFFER_ID);
+    const r2 = await scheduler.tick(null, now, { force: true });
+    assert.equal(r2.boosted, undefined);
+    assert.equal(notifs.mock.callCount(), 1);
+  });
+
+  test("offres sans candidature : seulement celles publiées après la mise en service", async () => {
+    const started = new Date(now.getTime() - 24 * HOUR);
+    setting = { key: "assistantReminders", value: { since: started } };
+    let filter = null;
+    setupTick([], [], []);
+    mock.method(Offer, "find", (f) => { if (f.status) filter = f; return q([]); });
+    await scheduler.tick(null, now, { force: true });
+    assert.equal(filter.createdAt.$gte.getTime(), started.getTime());
+    assert.equal(filter.createdAt.$lte.getTime(), now.getTime() - 48 * HOUR);
+    assert.equal(filter.targetProvider, null);
   });
 
   test("la nuit : aucune relance", async () => {

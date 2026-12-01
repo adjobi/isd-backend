@@ -121,6 +121,7 @@ async function tick(io, now = new Date(), { force = false } = {}) {
       if (sessions.length < BATCH) break;
       last = sessions[sessions.length - 1]._id;
     }
+    await boostOffers(now, startedAt, stats);
     return stats;
   } finally {
     await release();
@@ -167,6 +168,22 @@ async function processBatch(io, sessions, now, stats, startedAt) {
         assistant.nextStep(sit, r), session.offerId, session._id);
     }
     stats.sent += 1;
+  }
+}
+
+// Offre publique sans candidature depuis 48 h : une notification à la famille, une seule fois.
+// Seulement pour les offres publiées après la mise en service (pas de rafale au déploiement).
+const BOOST_AFTER_MS = 48 * HOUR;
+async function boostOffers(now, startedAt, stats) {
+  const offers = await Offer.find({
+    status: "open", targetProvider: null, "applications.0": { $exists: false },
+    createdAt: { $lte: new Date(now.getTime() - BOOST_AFTER_MS), $gte: new Date(Math.max(startedAt.getTime(), now.getTime() - MAX_AGE_MS)) },
+  }).select("_id family").limit(BATCH).lean();
+  for (const o of offers || []) {
+    if (!(await once(`offer-boost:${o._id}`))) continue;
+    await chat.notify(o.family, "Votre offre attend des candidats",
+      "Aucune candidature pour le moment : invitez des prestataires suggérés ou précisez votre offre.", String(o._id), null, "system_alert");
+    stats.boosted = (stats.boosted || 0) + 1;
   }
 }
 

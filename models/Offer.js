@@ -61,6 +61,14 @@ const offerSchema = new mongoose.Schema(
     // Offre republiée au titre de la garantie de remplacement : mise en relation gratuite
     replacementOf: { type: mongoose.Schema.Types.ObjectId, ref: "Offer", default: null },
     feeWaived: { type: Boolean, default: false },
+    // Prestataires invités à postuler par la famille (services/matching.js) : jamais montré aux prestataires.
+    invitations: [
+      {
+        _id: false,
+        provider: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+        at: { type: Date, default: Date.now },
+      },
+    ],
     // Candidatures reçues : étapes (services/applications.js), accord sur la mission,
     // puis négociation du salaire dans la discussion privée famille × prestataire.
     applications: [

@@ -19,6 +19,7 @@ const { maskName, hidePendingPhoto } = require("../utils/names");
 const { maskForDisplay: maskContacts } = require("../validators/contact");
 const rateLimit = require("../middleware/rateLimit");
 const trust = require("../services/trustContacts");
+const matching = require("../services/matching");
 
 // Champs d'une famille visibles par les prestataires : jamais de téléphone ni d'email.
 const PUBLIC_FAMILY_FIELDS = "firstName lastName city commune photo photoStatus";
@@ -44,6 +45,7 @@ for (const name of ["id", "offerId", "providerId"]) {
 const byUser = (req) => req.user?.id;
 const offerWriteLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, key: byUser, message: "Trop d'offres créées ou modifiées en peu de temps. Réessayez dans une heure." });
 const directOfferLimiter = rateLimit({ windowMs: 24 * 60 * 60 * 1000, max: 10, key: byUser, message: "Vous avez envoyé beaucoup de propositions directes aujourd'hui. Réessayez demain." });
+const inviteLimiter = rateLimit({ windowMs: 24 * 60 * 60 * 1000, max: 30, key: byUser, message: "Vous avez envoyé beaucoup d'invitations aujourd'hui. Réessayez demain." });
 const applyLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, key: byUser, message: "Trop de candidatures en peu de temps. Réessayez dans une heure." });
 const tooMany = (res, limiter, wait) => {
   res.set("Retry-After", String(wait));
@@ -92,7 +94,7 @@ const paidFor = (o, providerId) => !!o.paidAt && !!o.acceptedProvider && idOf(o.
 function serializeForProvider(offer, userId) {
   const o = typeof offer.toObject === "function" ? offer.toObject() : { ...offer };
   const mine = (o.applications || []).find((a) => idOf(a.provider) === userId);
-  const { applications, acceptedProvider, ...rest } = o;
+  const { applications, acceptedProvider, invitations, ...rest } = o;
   const isMine = idOf(acceptedProvider) === userId;
   return {
     ...rest,
@@ -106,6 +108,8 @@ function serializeForProvider(offer, userId) {
     isDirectOffer: !!o.targetProvider,
     applicantsCount: (applications || []).length,
     myApplication: mine ? apps.serializeApplication(mine) : null,
+    // Seulement « vous êtes invité » : jamais la liste des autres invités.
+    invitedMe: (invitations || []).some((i) => idOf(i.provider) === userId),
   };
 }
 
@@ -341,10 +345,52 @@ router.post("/", auth, restricted, offerWriteLimiter, async (req, res) => {
       }
       const budget = offerData.price ? ` (budget indicatif : ${formatPrice(offerData.price)})` : "";
       await notify(provider._id, "Nouvelle proposition directe", `Une famille souhaite discuter avec vous d'une mission${budget}. Ouvrez la discussion pour en parler.`, "booking_request", offer._id, sessionId);
+    } else {
+      // Offre publique : les prestataires qui correspondent sont prévenus (sans attendre).
+      matching.announce(offer).catch((err) => console.error("annonce de l'offre", err?.name || err));
     }
     return res.status(201).json({ message: "Offre créée", offer, sessionId, ...(moderation ? { moderation } : {}) });
   } catch (err) {
     return fail(res, err, "POST /offers");
+  }
+});
+
+// ================================
+// PRESTATAIRES SUGGÉRÉS ET INVITATIONS (famille propriétaire)
+// ================================
+async function ownOffer(req, res) {
+  if (!familyOnly(req, res)) return null;
+  const offer = await Offer.findById(req.params.id);
+  if (!offer || idOf(offer.family) !== String(req.user.id)) {
+    res.status(404).json({ message: "Offre introuvable" });
+    return null;
+  }
+  return offer;
+}
+
+router.get("/:id/suggestions", auth, async (req, res) => {
+  try {
+    const offer = await ownOffer(req, res);
+    if (!offer) return undefined;
+    if (offer.status !== "open" || offer.targetProvider) return res.json({ providers: [], invitesLeft: 0 });
+    const providers = await matching.suggestions(offer);
+    return res.json({ providers, invitesLeft: Math.max(0, matching.INVITES_MAX - (offer.invitations || []).length) });
+  } catch (err) {
+    return fail(res, err, "GET /offers/:id/suggestions");
+  }
+});
+
+router.post("/:id/invitations/:providerId", auth, restricted, async (req, res) => {
+  try {
+    const offer = await ownOffer(req, res);
+    if (!offer) return undefined;
+    const wait = inviteLimiter.hit(req);
+    if (wait) return tooMany(res, inviteLimiter, wait);
+    const refused = await matching.invite(offer, req.params.providerId);
+    if (refused) return res.status(refused.status).json({ message: refused.message });
+    return res.status(201).json({ message: "Invitation envoyée", invitesLeft: Math.max(0, matching.INVITES_MAX - offer.invitations.length) });
+  } catch (err) {
+    return fail(res, err, "POST /offers/:id/invitations/:providerId");
   }
 });
 

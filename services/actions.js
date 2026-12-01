@@ -22,11 +22,14 @@ const formatDay = (d) => new Date(d).toLocaleDateString("fr-FR", { weekday: "lon
 // Ordre d'affichage : ce qui bloque l'autre partie ou engage de l'argent d'abord.
 const PRIORITY = {
   end_response: 1, payment_rejected: 2, payment: 3, notice_confirm: 4, engagements: 5, trust_calls: 5, trust_contacts: 5,
-  applications: 6, counter_offer: 6, mission_confirm: 6, salary_propose: 6, start_date_reply: 7, start_date_propose: 8, review: 9,
+  applications: 6, offer_boost: 6, counter_offer: 6, mission_confirm: 6, salary_propose: 6, start_date_reply: 7, start_date_propose: 8, review: 9,
   identity: 10,
 };
 // Après un refus, on laisse 24 h avant de reproposer la vérification d'identité.
 const IDENTITY_RETRY_MS = 24 * 60 * 60 * 1000;
+// Offre publique sans candidature : proposée après 48 h, pendant 30 jours.
+const BOOST_AFTER_MS = 48 * 60 * 60 * 1000;
+const BOOST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 // On propose de donner son avis pendant 60 jours, sans relancer ensuite.
 const REVIEW_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
 
@@ -39,7 +42,7 @@ async function pendingActions(userId, tokenRole) {
 
   const [offers, sessions, invoices, contracts, confirmed] = await Promise.all([
     isFamily
-      ? Offer.find({ family: me, status: "open" }).select("description applications updatedAt").lean()
+      ? Offer.find({ family: me, status: "open" }).select("description applications targetProvider createdAt updatedAt").lean()
       : Offer.find({ status: "open", "applications.provider": me }).select("description family applications updatedAt").lean(),
     // Discussions de l'accord conclu (pas les discussions en cours avant l'accord)
     ChatSession.find({ [isFamily ? "familyId" : "providerId"]: me, status: { $nin: ["closed", "discussion"] }, startDate: null })
@@ -119,6 +122,15 @@ async function pendingActions(userId, tokenRole) {
           kind: "applications", params: { offerId: idOf(o) }, at: o.updatedAt,
           title: `${waiting.length} ${plural(waiting.length, "candidature attend", "candidatures attendent")} votre réponse`,
           text: o.description, cta: "Voir les candidats", route: "OfferDetail",
+        });
+      }
+      const age = now - new Date(o.createdAt || o.updatedAt || now).getTime();
+      if (!o.targetProvider && !(o.applications || []).length && age >= BOOST_AFTER_MS && age < BOOST_WINDOW_MS) {
+        add({
+          kind: "offer_boost", params: { offerId: idOf(o) }, at: o.createdAt,
+          title: "Votre offre n'a pas encore de candidature",
+          text: "Invitez des prestataires suggérés, précisez la description ou comparez votre budget aux tarifs affichés.",
+          cta: "Voir les suggestions", route: "OfferDetail",
         });
       }
       for (const a of o.applications || []) discussionActions(o, a, nameOf(a.provider));

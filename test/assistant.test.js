@@ -13,6 +13,7 @@ const { ChatSession, ChatMessage } = require("../models/Chat");
 const assistant = require("../services/assistant");
 const scheduler = require("../services/assistantScheduler");
 const payment = require("../services/payment");
+const AssistantQuota = require("../models/AssistantQuota");
 const { tokenFor, buildApp } = require("./helpers");
 
 const app = buildApp();
@@ -52,8 +53,20 @@ const fakeClient = (reply = "Votre prochaine étape : proposez une date de débu
     } } },
   };
 };
+// Compteurs AssistantQuota en mémoire (même sémantique que $inc + upsert).
+const quotaStore = () => {
+  const store = new Map();
+  mock.method(AssistantQuota, "findOneAndUpdate", (filter, update) => {
+    const cur = store.get(filter.key) || { key: filter.key, count: 0, ...update.$setOnInsert };
+    cur.count += update.$inc.count;
+    store.set(filter.key, cur);
+    return q({ ...cur });
+  });
+  return store;
+};
 // Mocks des modèles lus par l'assistante ; messages créés enregistrés.
 const setupData = ({ offer = offerDoc(), invoice = null, contract = null, past = [] } = {}) => {
+  const quotas = quotaStore();
   mock.method(Offer, "findById", () => q(offer));
   mock.method(Invoice, "findOne", () => q(invoice));
   mock.method(Contract, "findOne", () => q(contract));
@@ -61,7 +74,7 @@ const setupData = ({ offer = offerDoc(), invoice = null, contract = null, past =
   mock.method(payment, "missionLocked", async () => false);
   const created = [];
   mock.method(ChatMessage, "create", async (d) => { const m = { _id: `m${created.length}`, createdAt: new Date(), ...d }; created.push(m); return m; });
-  return { created };
+  return { created, quotas };
 };
 
 afterEach(() => {
@@ -232,10 +245,58 @@ describe("Assistante ISD : réponse", () => {
     setupData();
     const client = fakeClient();
     assistant.setClient(client);
-    for (let i = 0; i < assistant.MAX_CONCURRENT; i += 1) assert.equal(assistant.takeBudget(), true);
+    for (let i = 0; i < assistant.MAX_CONCURRENT; i += 1) assert.equal(await assistant.takeBudget(), true);
     const msg = await assistant.respond(null, fakeSession(), "family", FAMILY_ID, "@ISD ?");
     assert.equal(client.calls.length, 0);
     assert.equal(msg.meta.fallback, true);
+  });
+
+  test("quota en base : compteur par utilisateur et par heure, avec expiration", async () => {
+    const { quotas } = setupData();
+    const now = new Date("2026-12-01T10:30:00Z");
+    assert.equal(await assistant.takeQuota(FAMILY_ID, now), "ok");
+    const doc = quotas.get(`user:${FAMILY_ID}:2026-12-01T10`);
+    assert.equal(doc.count, 1);
+    assert.equal(doc.expiresAt.toISOString(), "2026-12-01T12:00:00.000Z");
+    for (let i = 1; i < assistant.QUESTIONS_PER_HOUR; i += 1) assert.equal(await assistant.takeQuota(FAMILY_ID, now), "ok");
+    assert.equal(await assistant.takeQuota(FAMILY_ID, now), "over");
+    // Heure suivante : nouveau compteur ; autre utilisateur : compteur à part.
+    assert.equal(await assistant.takeQuota(FAMILY_ID, new Date("2026-12-01T11:00:00Z")), "ok");
+    assert.equal(await assistant.takeQuota(PROVIDER_ID, now), "ok");
+  });
+
+  test("plafond quotidien global en base : au-delà, réponse de secours sans appel", async () => {
+    const { quotas } = setupData();
+    const client = fakeClient();
+    assistant.setClient(client);
+    const today = new Date().toISOString().slice(0, 10);
+    quotas.set(`global:${today}`, { key: `global:${today}`, count: 1000, expiresAt: new Date() });
+    const msg = await assistant.respond(null, fakeSession(), "family", FAMILY_ID, "@ISD ?");
+    assert.equal(client.calls.length, 0);
+    assert.equal(msg.meta.fallback, true);
+    // Les créneaux d'appel simultané ont été rendus.
+    quotas.delete(`global:${today}`);
+    for (let i = 0; i < assistant.MAX_CONCURRENT; i += 1) assert.equal(await assistant.takeBudget(), true);
+  });
+
+  test("appel accepté : compteur global du jour incrémenté en base", async () => {
+    const { quotas } = setupData();
+    assistant.setClient(fakeClient());
+    await assistant.respond(null, fakeSession(), "family", FAMILY_ID, "@ISD ?");
+    const today = new Date().toISOString().slice(0, 10);
+    assert.equal(quotas.get(`global:${today}`).count, 1);
+  });
+
+  test("base indisponible pour le quota : réponse de secours, aucun appel, jamais d'erreur", async () => {
+    setupData();
+    mock.method(console, "error", () => {});
+    mock.method(AssistantQuota, "findOneAndUpdate", () => { throw new Error("base indisponible"); });
+    const client = fakeClient();
+    assistant.setClient(client);
+    const msg = await assistant.respond(null, fakeSession(), "family", FAMILY_ID, "@ISD ?");
+    assert.equal(client.calls.length, 0);
+    assert.equal(msg.meta.fallback, true);
+    assert.equal(msg.meta.quota, undefined);
   });
 
   test("quota : 10 questions par heure, puis message d'attente sans appel à l'IA", async () => {

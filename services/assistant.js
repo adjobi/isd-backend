@@ -15,6 +15,7 @@ const { ChatMessage } = require("../models/Chat");
 const Offer = require("../models/Offer");
 const Invoice = require("../models/Invoice");
 const Contract = require("../models/Contract");
+const AssistantQuota = require("../models/AssistantQuota");
 const chat = require("./chat");
 const { containsChatContact, normalize } = require("../validators/contact");
 const { stageOf, turnOf, countersLeft } = require("./applications");
@@ -24,7 +25,7 @@ const MODEL = () => process.env.ASSISTANT_MODEL || "claude-opus-5-5";
 const ANSWER_MAX = 1200; // caractères affichés
 const MAX_TOKENS = 1024; // réflexion courte + réponse de 1 200 caractères au plus
 const MAX_CONCURRENT = 5; // appels à Claude simultanés (par instance) ; au-delà : réponse de secours
-const DAILY_MAX = () => Number(process.env.ASSISTANT_DAILY_MAX) || 1000; // appels par jour (par instance)
+const DAILY_MAX = () => Number(process.env.ASSISTANT_DAILY_MAX) || 1000; // appels à Claude par jour (toutes instances)
 const HISTORY_MESSAGES = 6; // derniers échanges avec l'assistante (questions + réponses) repris
 const QUESTIONS_PER_HOUR = 10; // par utilisateur
 const HOUR_MS = 60 * 60 * 1000;
@@ -259,37 +260,58 @@ function cleanAnswer(text) {
 }
 
 // ================================
-// QUOTA (mémoire du processus)
+// QUOTAS (en base : communs aux instances, conservés aux redémarrages)
 // ================================
-const asked = new Map(); // userId -> [horodatages]
-function takeQuota(userId, now = Date.now()) {
-  const key = String(userId);
-  const list = (asked.get(key) || []).filter((at) => now - at < HOUR_MS);
-  if (list.length >= QUESTIONS_PER_HOUR) {
-    asked.set(key, list);
-    return false;
+// Incrémente atomiquement un compteur et renvoie sa nouvelle valeur (créé au premier usage).
+async function bump(key, expiresAt) {
+  const inc = () => AssistantQuota.findOneAndUpdate(
+    { key },
+    { $inc: { count: 1 }, $setOnInsert: { expiresAt } },
+    { upsert: true, new: true },
+  ).lean();
+  let doc;
+  try {
+    doc = await inc();
+  } catch (err) {
+    if (err?.code !== 11000) throw err;
+    doc = await inc(); // créé au même instant par une autre requête : il existe maintenant
   }
-  list.push(now);
-  asked.set(key, list);
-  return true;
+  return Number(doc?.count) || 0;
 }
-// Plafond de coût : appels simultanés et appels du jour (par instance).
+const hourKey = (now) => now.toISOString().slice(0, 13); // AAAA-MM-JJTHH (UTC)
+const dayKey = (now) => now.toISOString().slice(0, 10);
+
+// Question d'un utilisateur : "ok", "over" (plus de QUESTIONS_PER_HOUR dans l'heure) ou "error"
+// (base indisponible : pas d'appel à l'IA, réponse de secours).
+async function takeQuota(userId, now = new Date()) {
+  try {
+    const hourStart = new Date(`${hourKey(now)}:00:00.000Z`);
+    const count = await bump(`user:${String(userId)}:${hourKey(now)}`, new Date(hourStart.getTime() + 2 * HOUR_MS));
+    return count > QUESTIONS_PER_HOUR ? "over" : "ok";
+  } catch (err) {
+    console.error("quota assistante :", err?.name || "erreur");
+    return "error";
+  }
+}
+
+// Plafond de coût avant un appel à Claude : appels simultanés (mémoire de l'instance) puis total
+// du jour en base (toutes instances). Base indisponible : pas d'appel.
 let inFlight = 0;
-let day = { key: "", count: 0 };
-function takeBudget(now = new Date()) {
-  const key = now.toISOString().slice(0, 10);
-  if (day.key !== key) day = { key, count: 0 };
-  if (inFlight >= MAX_CONCURRENT || day.count >= DAILY_MAX()) return false;
+async function takeBudget(now = new Date()) {
+  if (inFlight >= MAX_CONCURRENT) return false;
   inFlight += 1;
-  day.count += 1;
-  return true;
+  try {
+    const dayStart = new Date(`${dayKey(now)}T00:00:00.000Z`);
+    const count = await bump(`global:${dayKey(now)}`, new Date(dayStart.getTime() + 48 * HOUR_MS));
+    if (count <= DAILY_MAX()) return true;
+  } catch (err) {
+    console.error("plafond assistante :", err?.name || "erreur");
+  }
+  inFlight -= 1;
+  return false;
 }
 const releaseBudget = () => { inFlight = Math.max(0, inFlight - 1); };
-const resetQuota = () => { asked.clear(); inFlight = 0; day = { key: "", count: 0 }; };
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, list] of asked) if (!list.some((at) => now - at < HOUR_MS)) asked.delete(k);
-}, HOUR_MS).unref();
+const resetQuota = () => { inFlight = 0; };
 
 // ================================
 // DONNÉES DE LA DISCUSSION
@@ -331,7 +353,8 @@ async function respond(io, session, role, userId, text, { questionId = null } = 
     chat.emitMessage(io, msg, session);
     return msg;
   };
-  if (!takeQuota(userId)) {
+  const quota = await takeQuota(userId);
+  if (quota === "over") {
     return post("Vous m'avez posé beaucoup de questions en peu de temps. Réessayez dans un moment, ou écrivez à l'équipe ISD depuis la rubrique Aide.", { quota: true });
   }
   const snap = await snapshot(session);
@@ -340,7 +363,7 @@ async function respond(io, session, role, userId, text, { questionId = null } = 
 
   let answer = null;
   // Une question qui contient des coordonnées (possible après paiement) n'est jamais envoyée à l'IA.
-  if (enabled() && !containsChatContact(question) && takeBudget()) {
+  if (quota === "ok" && enabled() && !containsChatContact(question) && await takeBudget()) {
     try {
       const past = await history(session, role, questionId);
       const messages = [

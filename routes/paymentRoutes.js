@@ -95,7 +95,7 @@ function serializeInvoice(invoice, role) {
 }
 
 // « 3 000 F » (espaces ordinaires).
-const francs = (n) => `${String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, " ")} F`;
+const francs = (n) => `${String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, " ")} FCFA`;
 
 // Procédure affichée à la famille (5 étapes).
 const paymentSteps = (invoice) => [

@@ -188,7 +188,7 @@ describe("Capture de la famille", () => {
     const a = await proof(T.family, OFFER1, familySms({ to: "0505050505", amount: "2 000" }));
     assert.deepEqual(a.ocr.warnings.map((w) => w.code), ["recipient_mismatch", "amount_too_low"]);
     assert.equal(a.ocr.warnings[0].message, "Le destinataire sur la capture ne semble pas être le numéro ISD. Vérifiez avant d'envoyer.");
-    assert.equal(a.ocr.warnings[1].message, "Le montant lu (2 000 F) est inférieur au montant dû (3 000 F).");
+    assert.equal(a.ocr.warnings[1].message, "Le montant lu (2 000 FCFA) est inférieur au montant dû (3 000 FCFA).");
     mock.method(paymentOcr, "recognizeText", async () => { throw Object.assign(new Error("délai"), { timeout: true }); });
     const b = await upload(`/api/payments/${OFFER1}/proof`, T.family);
     assert.equal(b.status, 201);
@@ -264,7 +264,7 @@ describe("Rapprochement automatique", () => {
     const g = await as("get", `/api/payments/${OFFER1}`, T.family);
     assert.equal(g.body.invoice.review.state, "verifying");
     assert.equal(g.body.payment.steps.length, 5);
-    assert.match(g.body.payment.steps[1], /Envoyez exactement 3 000 F au numéro ISD/);
+    assert.match(g.body.payment.steps[1], /Envoyez exactement 3 000 FCFA au numéro ISD/);
 
     const add = await received();
     assert.equal(add.status, 201, JSON.stringify(add.body));

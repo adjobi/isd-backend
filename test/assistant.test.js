@@ -8,6 +8,7 @@ const Contract = require("../models/Contract");
 const Notification = require("../models/Notification");
 const SchedulerLock = require("../models/SchedulerLock");
 const ReminderLog = require("../models/ReminderLog");
+const Setting = require("../models/Setting");
 const { ChatSession, ChatMessage } = require("../models/Chat");
 const assistant = require("../services/assistant");
 const scheduler = require("../services/assistantScheduler");
@@ -331,8 +332,15 @@ describe("POST /api/chat/sessions/:sessionId/messages avec @ISD", () => {
 describe("Relances de l'assistante", () => {
   const now = new Date("2026-12-01T10:00:00Z");
   let logs;
+  let setting;
   beforeEach(() => {
     logs = new Set();
+    // Relances mises en service bien avant `now`, sauf test contraire.
+    setting = { key: "assistantReminders", value: { since: new Date("2026-01-01T00:00:00Z") } };
+    mock.method(Setting, "findOneAndUpdate", (filter, update) => {
+      if (!setting) setting = { key: filter.key, ...update.$setOnInsert };
+      return q(setting);
+    });
     mock.method(SchedulerLock, "findOneAndUpdate", () => q({ owner: require("../services/assistantScheduler").OWNER }));
     mock.method(SchedulerLock, "updateOne", async () => ({}));
     mock.method(ReminderLog, "create", async ({ key }) => {
@@ -377,6 +385,37 @@ describe("Relances de l'assistante", () => {
     const r2 = await scheduler.tick(null, now, { force: true });
     assert.equal(r2.sent, 0);
     assert.equal(created.length, 1);
+  });
+
+  test("dueIndex : attente commencée avant la mise en service, jamais relancée", () => {
+    const started = new Date(now.getTime() - 48 * HOUR);
+    const sit = (h) => ({ step: "salary_reply", actor: "family", since: new Date(now.getTime() - h * HOUR) });
+    assert.equal(scheduler.dueIndex(sit(50), now, started), -1);
+    assert.equal(scheduler.dueIndex(sit(30), now, started), 0);
+  });
+
+  test("premier passage : mise en service enregistrée, anciennes attentes ignorées, nouvelles relancées ensuite", async () => {
+    setting = null; // jamais lancé
+    const old = new Date(now.getTime() - 30 * HOUR);
+    const { created } = setupTick([fakeSession({ status: "discussion" })], [offerDoc({ missionAgreed: { family: old } })]);
+    const r1 = await scheduler.tick(null, now, { force: true });
+    assert.equal(r1.sent, 0);
+    assert.equal(new Date(setting.value.since).getTime(), now.getTime());
+    // Deux jours plus tard : l'ancienne attente reste ignorée (date de mise en service conservée).
+    const later = new Date(now.getTime() + 48 * HOUR);
+    const r2 = await scheduler.tick(null, later, { force: true });
+    assert.equal(r2.sent, 0);
+    assert.equal(new Date(setting.value.since).getTime(), now.getTime());
+    assert.equal(created.length, 0);
+  });
+
+  test("nouvelle attente après la mise en service : relancée", async () => {
+    setting = { key: "assistantReminders", value: { since: new Date(now.getTime() - 48 * HOUR) } };
+    const agreed = new Date(now.getTime() - 25 * HOUR);
+    const { created } = setupTick([fakeSession({ status: "discussion" })], [offerDoc({ missionAgreed: { family: agreed } })]);
+    const r = await scheduler.tick(null, now, { force: true });
+    assert.equal(r.sent, 1);
+    assert.equal(created[0].visibleTo, "provider");
   });
 
   test("la nuit : aucune relance", async () => {

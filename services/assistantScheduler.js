@@ -2,7 +2,9 @@
 // salaire, date de début, facture, engagements, fin de mission), l'assistante écrit dans le chat à
 // la personne qui doit agir (ou aux deux), avec une notification.
 // - 2 relances au plus par attente : après 24 h puis après 72 h ; une nouvelle proposition ouvre une
-//   nouvelle attente. Une attente de plus de 7 jours n'est plus relancée (pas de rafale au déploiement).
+//   nouvelle attente. Une attente de plus de 7 jours n'est plus relancée.
+// - Une attente commencée avant la mise en service des relances n'est jamais relancée (pas de
+//   rafale au déploiement) : date du premier passage, enregistrée une fois (Setting « assistantReminders »).
 // - Entre 8 h et 20 h (heure d'Abidjan = UTC) seulement.
 // - Textes fixes (services/assistant.js) : aucune donnée envoyée à l'IA pour les relances.
 // - Idempotent (ReminderLog) et une seule instance à la fois (SchedulerLock), comme le calendrier.
@@ -15,6 +17,7 @@ const Offer = require("../models/Offer");
 const Invoice = require("../models/Invoice");
 const Contract = require("../models/Contract");
 const SchedulerLock = require("../models/SchedulerLock");
+const Setting = require("../models/Setting");
 const ReminderLog = require("../models/ReminderLog");
 const chat = require("./chat");
 const assistant = require("./assistant");
@@ -63,9 +66,30 @@ async function once(key) {
   }
 }
 
+// Date de mise en service des relances : fixée au premier passage, jamais modifiée ensuite.
+const SETTING_KEY = "assistantReminders";
+async function serviceStart(now) {
+  const read = () => Setting.findOne({ key: SETTING_KEY }).lean();
+  let doc;
+  try {
+    doc = await Setting.findOneAndUpdate(
+      { key: SETTING_KEY },
+      { $setOnInsert: { value: { since: now } } },
+      { upsert: true, new: true },
+    ).lean();
+  } catch (err) {
+    if (err?.code !== 11000) throw err;
+    doc = await read(); // créée au même moment par une autre instance
+  }
+  const since = doc?.value?.since ? new Date(doc.value.since) : null;
+  return since && !Number.isNaN(since.getTime()) ? since : now;
+}
+
 // Relance due pour cette situation à `now` : index de la relance (0, 1) ou -1. Fonction pure.
-function dueIndex(sit, now) {
+// startedAt : mise en service des relances ; une attente commencée avant n'est pas relancée.
+function dueIndex(sit, now, startedAt = null) {
   if (!sit || !sit.actor || !NUDGED.has(sit.step) || !sit.since) return -1;
+  if (startedAt && new Date(sit.since) < startedAt) return -1;
   const age = now.getTime() - new Date(sit.since).getTime();
   if (age > MAX_AGE_MS) return -1;
   for (let i = DELAYS_H.length - 1; i >= 0; i -= 1) if (age >= DELAYS_H[i] * HOUR) return i;
@@ -86,13 +110,14 @@ async function tick(io, now = new Date(), { force = false } = {}) {
   if (!(await acquire(now))) return stats;
   stats.ran = true;
   try {
+    const startedAt = await serviceStart(now);
     // Par lots, dans l'ordre des identifiants : toutes les discussions finissent par être vues.
     const filter = { status: { $ne: "closed" }, updatedAt: { $gt: new Date(now.getTime() - 2 * MAX_AGE_MS) } };
     let last = null;
     for (;;) {
       const sessions = await ChatSession.find(last ? { ...filter, _id: { $gt: last } } : filter).sort({ _id: 1 }).limit(BATCH).lean();
       if (!sessions.length) break;
-      await processBatch(io, sessions, now, stats);
+      await processBatch(io, sessions, now, stats, startedAt);
       if (sessions.length < BATCH) break;
       last = sessions[sessions.length - 1]._id;
     }
@@ -102,7 +127,7 @@ async function tick(io, now = new Date(), { force = false } = {}) {
   }
 }
 
-async function processBatch(io, sessions, now, stats) {
+async function processBatch(io, sessions, now, stats, startedAt) {
   const offerIds = [...new Set(sessions.map((s) => String(s.offerId)))];
   const [offers, invoices, contracts] = await Promise.all([
     Offer.find({ _id: { $in: offerIds } }).select("serviceType duration agreedPrice agreedUnit applications").lean(),
@@ -126,7 +151,7 @@ async function processBatch(io, sessions, now, stats) {
       contract: session.isPaid ? contractOf.get(pair(key, session.providerId)) || null : null,
     };
     const sit = assistant.situation(snap);
-    const i = dueIndex(sit, now);
+    const i = dueIndex(sit, now, startedAt);
     if (i < 0) continue;
     if (!(await once(`assistant:${session._id}:${sit.stamp}:${i}`))) continue;
     const visibleTo = sit.actor === "both" ? null : sit.actor;
@@ -156,4 +181,4 @@ function start(io, { intervalMs = INTERVAL_MS } = {}) {
 }
 function stop() { if (timer) clearInterval(timer); timer = null; }
 
-module.exports = { start, stop, tick, dueIndex, reminderText, daytime, DELAYS_H, MAX_AGE_MS, OWNER };
+module.exports = { start, stop, tick, dueIndex, reminderText, daytime, DELAYS_H, MAX_AGE_MS, OWNER, serviceStart, SETTING_KEY };

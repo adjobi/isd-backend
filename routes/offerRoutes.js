@@ -9,6 +9,7 @@ const Notification = require("../models/Notification");
 const { ChatMessage } = require("../models/Chat");
 const { PUBLIC_PROVIDER_FIELDS } = require("../controllers/nannyController");
 const { validateOffer, readAmount, readMessage, MAX_COUNTERS } = require("../validators/offer");
+const { readSalary } = require("../validators/salary");
 const { checkSplitContact } = require("../validators/profile");
 const OFFER_TEXT_FIELDS = ["description", "city", "subjects"];
 const chat = require("../services/chat");
@@ -707,10 +708,13 @@ router.post("/:offerId/applications/:providerId/counter", auth, restricted, asyn
     }
     const a = readAmount((req.body || {}).amount);
     if (a.error) return res.status(400).json({ message: a.error, errors: { amount: a.error } });
+    // Fourchette réaliste selon l'unité du prestataire (garde-fou contre les erreurs d'unité).
+    const unit = await unitOf(app.provider);
+    const s = readSalary(a.value, unit);
+    if (s.error) return res.status(400).json({ message: s.error, errors: { amount: s.error } });
     if (turn !== "either" && a.value === app.proposedPrice) return res.status(400).json({ message: "Ce prix est déjà sur la table : acceptez-le plutôt." });
 
     const io = req.app.get("io");
-    const unit = await unitOf(app.provider);
     const previousCard = app.priceCardId;
     const cardId = new mongoose.Types.ObjectId();
     app.history.push({ by: actor, amount: a.value, unit });

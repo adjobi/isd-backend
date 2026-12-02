@@ -5,7 +5,7 @@ const authMiddleware = require("../middleware/authMiddleware");
 const User = require("../models/User");
 const IdentityCheck = require("../models/IdentityCheck");
 const Report = require("../models/Report");
-const { validateProfile, checkSplitContact, PUBLIC_PROFILE_FIELDS, SPLIT_PROFILE_FIELDS } = require("../validators/profile");
+const { validateProfile, checkSplitContact, checkPricing, PUBLIC_PROFILE_FIELDS, SPLIT_PROFILE_FIELDS } = require("../validators/profile");
 const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
 const photoScan = require("../services/photoScan");
@@ -88,8 +88,9 @@ router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, r
     const { updates, errors, contact } = validateProfile(req.body, req.user.role);
     let code;
     const current = await User.findById(req.user.id)
-      .select(`firstName lastName isVerified phone photo role ${PUBLIC_PROFILE_FIELDS.join(" ")} +trustContacts`).lean();
+      .select(`firstName lastName isVerified phone photo role pricingType pricingAmount ${PUBLIC_PROFILE_FIELDS.join(" ")} +trustContacts`).lean();
     if (!current) return res.status(404).json({ message: "Compte introuvable" });
+    checkPricing(updates, current, errors);
 
     // Nounou : le téléphone du compte ne peut pas être celui d'un de ses contacts de confiance.
     if (updates.phone && Array.isArray(current.trustContacts) && current.trustContacts.some((c) => trust.samePhone(c.phone, updates.phone))) {

@@ -199,6 +199,7 @@ function validateProfile(body, role) {
       if (typeof n === "number" && Number.isInteger(n) && n >= PRICE_MIN && n <= PRICE_MAX) updates.pricingAmount = n;
       else errors.pricingAmount = `Tarif entre ${PRICE_MIN} et ${PRICE_MAX.toLocaleString("fr-FR")} FCFA`;
     }
+    // Fourchette selon l'unité : contrôlée par la route (l'unité enregistrée peut servir), voir checkPricing.
   }
   if (role === "tutor" && has("subjects")) {
     updates.subjects = readList(body.subjects, { field: "subjects", label: "Matières", errors, contact });
@@ -211,7 +212,23 @@ function validateProfile(body, role) {
 
 const hasContactError = (errors) => Object.values(errors || {}).includes(CONTACT_MESSAGE);
 
+// Tarif d'un prestataire : fourchette réaliste selon l'unité (validators/salary.js).
+// Contrôlé dès que le montant ou l'unité change ; l'autre valeur vient du profil enregistré.
+// Un tarif déjà enregistré hors fourchette n'est pas touché tant qu'il n'est pas modifié.
+function checkPricing(updates, stored, errors) {
+  if (updates.pricingAmount === undefined && updates.pricingType === undefined) return;
+  if (errors.pricingAmount || errors.pricingType) return;
+  const amount = updates.pricingAmount ?? stored?.pricingAmount;
+  const unit = updates.pricingType ?? stored?.pricingType ?? "month";
+  if (typeof amount !== "number") return;
+  // L'application renvoie tout le formulaire : un tarif identique à celui enregistré n'est pas recontrôlé.
+  if (amount === stored?.pricingAmount && unit === (stored?.pricingType ?? "month")) return;
+  const r = require("./salary").readSalary(amount, unit, "tarif");
+  if (r.error) errors.pricingAmount = r.error;
+}
+
 module.exports = {
+  checkPricing,
   validateProfile, readText, readList, readName, readPhone, screenField, newContactReport, hasContactAttempt, checkSplitContact,
   PUBLIC_PROFILE_FIELDS, SPLIT_PROFILE_FIELDS,
   containsContact, hasContactError, CONTACT_MESSAGE, PHOTO_MAX_BYTES,

@@ -7,6 +7,7 @@ const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
 const trust = require("../services/trustContacts");
 const { readText, readList, readName, readPhone, newContactReport, checkSplitContact } = require("../validators/profile");
+const { readSalary } = require("../validators/salary");
 
 // Durée des sessions : 7 jours pour l'app, 12 h pour l'Espace ISD (droits d'administration).
 const SESSION = "7d";
@@ -72,6 +73,20 @@ exports.register = async (req, res) => {
     if (role === "tutor" && subjects !== undefined && subjects !== null) {
       cleanSubjects = readList(subjects, { field: "subjects", label: "Matières", errors, contact });
     }
+    // Tarif facultatif à l'inscription : unité du rôle et fourchette réaliste (validators/salary.js).
+    let cleanPricingType;
+    let cleanPricingAmount;
+    if (role === "nanny" || role === "tutor") {
+      const units = role === "nanny" ? ["month", "day", "hour"] : ["hour", "session", "day", "month"];
+      if (pricingType !== undefined && pricingType !== null && pricingType !== "") {
+        if (units.includes(pricingType)) cleanPricingType = pricingType;
+        else errors.pricingType = "Unité de tarif invalide";
+      }
+      if (pricingAmount !== undefined && pricingAmount !== null && pricingAmount !== "") {
+        const r = readSalary(pricingAmount, cleanPricingType || "month", "tarif");
+        if (r.error) errors.pricingAmount = r.error; else cleanPricingAmount = r.value;
+      }
+    }
     // Numéro réparti entre ville, commune et matières : refus.
     checkSplitContact({ data: { firstName: cleanFirst, lastName: cleanLast, city: cleanCity, commune: cleanCommune || undefined, subjects: cleanSubjects }, stored: null, fields: ["firstName", "lastName", "city", "commune", "subjects"], errors, contact });
 
@@ -109,7 +124,7 @@ exports.register = async (req, res) => {
       city: cleanCity,
       commune: cleanCommune || "",
       // Prestataire : le type de service est toujours celui du profil (jamais celui envoyé par l'app).
-      ...(role !== "family" && { serviceType: role, pricingType, pricingAmount }),
+      ...(role !== "family" && { serviceType: role, pricingType: cleanPricingType, pricingAmount: cleanPricingAmount }),
       ...(role === "tutor" && { subjects: cleanSubjects || [] }),
       isProfileCompleted: false,
     });

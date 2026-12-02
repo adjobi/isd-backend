@@ -125,16 +125,17 @@ describe("Planificateur du calendrier", () => {
     await run("2026-11-30T08:00:00Z");
     const j2 = db.all(Notification).find((n) => n.title === "Salaire à verser dans 2 jours");
     assert.equal(j2.userId, FAMILY);
-    assert.equal(j2.message, "Échéance du salaire de Awa le mercredi 2 décembre. L'estimation est dans « Ma semaine ». ISD n'intervient pas dans ce paiement.");
+    assert.equal(j2.message, "Le salaire de Awa est attendu le mercredi 2 décembre. Une fois payé, appuyez sur « J'ai versé le salaire » dans l'écran Salaire. ISD n'intervient pas dans ce paiement.");
     assert.doesNotMatch(j2.message, /\d{2}\s?000|FCFA/, "jamais de montant");
     await run("2026-12-02T08:00:00Z");
     assert.ok(titles(FAMILY).includes("Salaire à verser aujourd'hui"));
-    assert.ok(!titles(PROVIDER).some((x) => x.startsWith("Salaire")));
+    assert.ok(!titles(PROVIDER).includes("Salaire à verser aujourd'hui"), "le rappel « à verser » ne va qu'à la famille");
     setup();
     setSalary();
     db.seed(SalaryPayment, { contractId: CONTRACT, offerId: OFFER, dueDate: "2026-12-02", amount: 60000, method: "cash", paidOn: "2026-11-30", declaredAt: new Date(), status: "declared" });
     await run("2026-12-02T08:00:00Z");
     assert.ok(!titles(FAMILY).includes("Salaire à verser aujourd'hui"));
+    assert.ok(!titles(PROVIDER).includes("Votre salaire est attendu aujourd'hui"), "déjà déclaré : rien à attendre");
   });
 
   test("bilan scolaire mensuel le 1er à 8:00, une seule fois", async () => {
@@ -176,11 +177,96 @@ describe("Planificateur du calendrier", () => {
     assert.equal(stats.purged, 1, "mission disparue : supprimée");
   });
 
-  test("pas d'échéance fixée par la famille : aucun rappel de salaire", async () => {
-    setup();
+  test("pas d'échéance fixée par la famille : rappels sur l'échéance par défaut (jour du mois du début)", async () => {
+    setup(); // début le 2 novembre → échéance par défaut le 2 de chaque mois
     await run("2026-11-30T08:00:00Z");
+    assert.ok(titles(FAMILY).includes("Salaire à verser dans 2 jours"));
     await run("2026-12-02T08:00:00Z");
+    assert.ok(titles(FAMILY).includes("Salaire à verser aujourd'hui"));
+    assert.ok(titles(PROVIDER).includes("Votre salaire est attendu aujourd'hui"));
+  });
+
+  test("le jour J, le prestataire sait que son salaire est attendu et ce qui va suivre", async () => {
+    setup();
+    setSalary();
+    await run("2026-12-02T07:59:00Z");
+    assert.ok(!titles(PROVIDER).includes("Votre salaire est attendu aujourd'hui"), "pas avant 8:00");
+    await run("2026-12-02T08:00:00Z");
+    await run("2026-12-02T08:01:00Z");
+    const n = db.all(Notification).filter((x) => x.title === "Votre salaire est attendu aujourd'hui");
+    assert.equal(n.length, 1, "une seule fois");
+    assert.equal(n[0].userId, PROVIDER);
+    assert.equal(n[0].message, "Famille Marie doit vous verser votre salaire aujourd'hui. Dès qu'elle l'indique, une alerte vous demandera de confirmer la réception.");
+    assert.equal(n[0].metadata.category, "salary");
+  });
+
+  test("J+2 sans déclaration : « Salaire en retard » (famille) et relance du prestataire, une seule fois", async () => {
+    setup();
+    setSalary();
+    await run("2026-12-04T07:59:00Z");
+    assert.ok(!titles(FAMILY).includes("Salaire en retard"), "pas avant 8:00");
+    await run("2026-12-04T08:00:00Z");
+    await run("2026-12-04T09:00:00Z");
+    const late = db.all(Notification).filter((x) => x.title === "Salaire en retard");
+    assert.equal(late.length, 1);
+    assert.equal(late[0].userId, FAMILY);
+    assert.equal(late[0].priority, "high");
+    assert.equal(late[0].message, "Le salaire de Awa était attendu le mercredi 2 décembre. Si vous l'avez déjà payé, appuyez sur « J'ai versé le salaire » dans l'écran Salaire ; sinon, prévenez Awa dans le chat.");
+    const p = db.all(Notification).filter((x) => x.title === "Salaire pas encore indiqué comme versé");
+    assert.equal(p.length, 1);
+    assert.equal(p[0].userId, PROVIDER);
+    assert.equal(p[0].message, "Votre salaire était attendu le mercredi 2 décembre. Parlez-en avec Famille Marie dans le chat ; en cas de souci, contactez l'aide ISD.");
+    // Versement déclaré (même en retard) : plus de relance.
+    setup();
+    setSalary();
+    db.seed(SalaryPayment, { contractId: CONTRACT, offerId: OFFER, dueDate: "2026-12-02", amount: 60000, method: "cash", paidOn: "2026-12-03", declaredAt: new Date("2026-12-03T10:00:00Z"), status: "declared" });
+    await run("2026-12-04T08:00:00Z");
+    assert.ok(!titles(FAMILY).includes("Salaire en retard"));
+    assert.ok(!titles(PROVIDER).includes("Salaire pas encore indiqué comme versé"));
+  });
+
+  test("pas de relance « en retard » pour une échéance avant le début de la mission", async () => {
+    setup({ contract: { terms: { family: { firstName: "Marie" }, provider: { firstName: "Awa" }, serviceType: "nanny", agreedPrice: 60000, unit: "month", startDate: new Date("2026-12-03T00:00:00Z") } } });
+    setSalary(); // échéance le 2 : avant le début (3 décembre)
+    await run("2026-12-04T08:00:00Z");
     assert.ok(!db.all(Notification).some((n) => n.metadata.category === "salary"));
+  });
+
+  test("versement déclaré sans réponse depuis 2 jours : le prestataire est invité à confirmer, une seule fois", async () => {
+    setup();
+    setSalary();
+    db.seed(SalaryPayment, { _id: "64b0000000000000000000e9", contractId: CONTRACT, offerId: OFFER, dueDate: "2026-12-02", amount: 60000, method: "cash", paidOn: "2026-12-02", declaredAt: new Date("2026-12-02T09:00:00Z"), status: "declared" });
+    await run("2026-12-04T08:30:00Z");
+    assert.ok(!titles(PROVIDER).includes("Confirmez la réception de votre salaire"), "moins de 2 jours");
+    await run("2026-12-04T09:00:00Z");
+    await run("2026-12-04T10:00:00Z");
+    const n = db.all(Notification).filter((x) => x.title === "Confirmez la réception de votre salaire");
+    assert.equal(n.length, 1);
+    assert.equal(n[0].userId, PROVIDER);
+    assert.equal(n[0].message, "Famille Marie indique avoir versé votre salaire (échéance du mercredi 2 décembre). Ouvrez l'écran Salaire et appuyez sur « Oui, je l'ai reçu » ou sur « Je n'ai pas reçu ».");
+    // Déjà confirmé : rien.
+    setup();
+    setSalary();
+    db.seed(SalaryPayment, { contractId: CONTRACT, offerId: OFFER, dueDate: "2026-12-02", amount: 60000, method: "cash", paidOn: "2026-12-02", declaredAt: new Date("2026-12-02T09:00:00Z"), status: "received" });
+    await run("2026-12-04T09:00:00Z");
+    assert.ok(!titles(PROVIDER).includes("Confirmez la réception de votre salaire"));
+  });
+
+  test("rappels de salaire : jamais de montant, et catégorie coupée respectée", async () => {
+    setup();
+    setSalary();
+    db.seed(SalaryPayment, { contractId: CONTRACT, offerId: OFFER, dueDate: "2026-11-02", amount: 61234, method: "cash", paidOn: "2026-11-02", declaredAt: new Date("2026-11-02T09:00:00Z"), status: "declared" });
+    for (const iso of ["2026-11-30T08:00:00Z", "2026-12-02T08:00:00Z", "2026-12-04T08:00:00Z"]) await run(iso);
+    const salaryNotes = db.all(Notification).filter((n) => n.metadata.category === "salary");
+    assert.ok(salaryNotes.length >= 5);
+    assert.doesNotMatch(JSON.stringify([salaryNotes, emitted]), /FCFA|60\s?000|61[\s\u00a0\u202f.,]?234/);
+    setup();
+    setSalary();
+    db.seed(CalendarPreference, { userId: PROVIDER, muted: ["salary"] });
+    await run("2026-12-02T08:00:00Z");
+    await run("2026-12-04T08:00:00Z");
+    assert.ok(!titles(PROVIDER).some((x) => /salaire/i.test(x)), "catégorie coupée par le prestataire");
+    assert.ok(titles(FAMILY).includes("Salaire en retard"), "la famille garde ses rappels");
   });
 
   test("planning non confirmé (proposition seule) : ni récapitulatif de créneaux, ni créneau non pointé, ni résumé à remplir", async () => {
@@ -188,14 +274,17 @@ describe("Planificateur du calendrier", () => {
     await MissionCalendar.updateOne({ contractId: CONTRACT }, { $set: { versions: [], pending: { slots: [{ days: [1, 2, 3, 4, 5], start: "07:00", end: "17:00", subjects: [] }], effectiveFrom: "2026-11-30", by: "family", at: new Date() } } });
     db.seed(CheckIn, { contractId: CONTRACT, offerId: OFFER, date: "2026-12-02", slotStart: "07:00", slotEnd: "17:00", arrivedAt: new Date("2026-12-02T07:00:00Z") });
     for (const iso of ["2026-12-02T06:30:00Z", "2026-12-02T07:15:00Z", "2026-12-02T17:30:00Z"]) await run(iso);
-    assert.deepEqual(db.all(Notification), []);
+    // Le salaire ne dépend pas du planning : ses rappels suivent l'échéance (fixée ou par défaut).
+    assert.deepEqual(db.all(Notification).filter((n) => n.metadata.category !== "salary"), []);
   });
 
-  test("aucun calendrier pour la mission : rien n'est envoyé", async () => {
+  test("aucun calendrier pour la mission : seuls les rappels de salaire (échéance par défaut) sont envoyés", async () => {
     setup();
     await MissionCalendar.deleteMany({});
     for (const iso of ["2026-11-30T08:00:00Z", "2026-12-02T06:30:00Z", "2026-12-02T07:15:00Z", "2026-12-02T08:00:00Z", "2026-12-02T17:30:00Z"]) await run(iso);
-    assert.deepEqual(db.all(Notification), []);
+    assert.deepEqual(db.all(Notification).filter((n) => n.metadata.category !== "salary"), []);
+    assert.deepEqual(titles(FAMILY).sort(), ["Salaire à verser aujourd'hui", "Salaire à verser dans 2 jours"]);
+    assert.deepEqual(titles(PROVIDER), ["Votre salaire est attendu aujourd'hui"]);
   });
 
   test("planning non confirmé mais tâche créée : la tâche est rappelée (et seule au récapitulatif)", async () => {

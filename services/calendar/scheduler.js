@@ -1,6 +1,6 @@
 // Planificateur interne du calendrier de mission (fuseau Africa/Abidjan) : récapitulatif du matin,
 // rappels de tâches, tâche en retard, créneau non pointé, résumé du jour à remplir, échéance du
-// salaire (J-2 et J), bilan scolaire mensuel, purge des fiches enfant 30 jours après la fin,
+// salaire (famille J-2, J et J+2 ; prestataire J, J+2 et confirmation de réception), bilan scolaire mensuel, purge des fiches enfant 30 jours après la fin,
 // annonce du verrouillage quand un préavis arrive à son terme.
 // - Idempotent : chaque rappel a une clé unique (ReminderLog) ; jamais deux fois le même.
 // - Multi-instance : un verrou en base (SchedulerLock) ; une seule instance travaille à la fois.
@@ -23,6 +23,7 @@ const { contextOf, nameOf, familyLabel, partiesMatch } = require("./access");
 const t = require("./time");
 const occ = require("./occurrences");
 const view = require("./view");
+const salary = require("./salary");
 const school = require("./school");
 const { notify, prefsOf, inQuietHours } = require("./notify");
 const TrustCheck = require("../../models/TrustCheck");
@@ -106,7 +107,7 @@ async function missionJobs(io, ctx, now, stats, morning) {
   const today = L.date;
   const data = await view.loadWindow(ctx, today, t.addDays(today, 2));
   // Aucune alerte surprise : les rappels liés aux créneaux n'existent qu'une fois le planning
-  // confirmé par les deux parties ; ceux du salaire qu'une fois l'échéance fixée par la famille.
+  // confirmé par les deux parties. Le salaire suit l'échéance fixée, ou celle par défaut.
   const planConfirmed = (data.calendar?.versions || []).length > 0;
   const slotsToday = planConfirmed ? data.slots.filter((s) => s.date === today && s.status === "planned") : [];
   const tasksToday = data.taskOccs.filter((o) => o.date === today);
@@ -168,16 +169,52 @@ async function missionJobs(io, ctx, now, stats, morning) {
     }
   }
 
-  // Échéance du salaire : J-2 et J, à partir de 8:00 (famille).
-  if (L.minutes >= SALARY_MIN && data.calendar?.salary?.setAt) {
+  // Salaire, à partir de 8:00 (échéance fixée par la famille, ou par défaut le jour du mois du début) :
+  // - famille : J-2, J, puis J+2 si rien n'est déclaré ;
+  // - prestataire : J (salaire attendu), J+2 si rien n'est déclaré, et confirmation de réception
+  //   2 jours après la déclaration de la famille.
+  // Jamais de montant dans les messages : l'estimation est dans l'écran Salaire.
+  if (L.minutes >= SALARY_MIN) {
+    const sched = data.schedule;
+    const declaredFor = (due) => SalaryPayment.findOne({ contractId: ctx.contractId, dueDate: due, status: { $in: ["declared", "received"] } }).select("_id").lean();
     for (const due of data.salaryDue.map((d) => d.date)) {
-      const j = due === today ? "j" : due === t.addDays(today, 2) && data.schedule.frequency !== "session" ? "j2" : null;
-      if (!j) continue;
-      const paid = await SalaryPayment.findOne({ contractId: ctx.contractId, dueDate: due, status: { $in: ["declared", "received"] } }).select("_id").lean();
-      if (paid) continue;
+      const j = due === today ? "j" : due === t.addDays(today, 2) && sched.frequency !== "session" ? "j2" : null;
+      if (!j || (await declaredFor(due))) continue;
+      const day = t.formatDay(due);
       await remind(io, `salary:${ctx.contractId}:${due}:${j}`, ctx.familyId, {
         title: j === "j" ? "Salaire à verser aujourd'hui" : "Salaire à verser dans 2 jours", category: "salary", offerId: ctx.offerId, ref: due,
-        message: `Échéance du salaire de ${who} le ${t.formatDay(due)}. L'estimation est dans « Ma semaine ». ISD n'intervient pas dans ce paiement.`,
+        message: `Le salaire de ${who} est attendu le ${day}. Une fois payé, appuyez sur « J'ai versé le salaire » dans l'écran Salaire. ISD n'intervient pas dans ce paiement.`,
+      }, now, stats);
+      if (j === "j") {
+        await remind(io, `salary-expected:${ctx.contractId}:${due}`, ctx.providerId, {
+          title: "Votre salaire est attendu aujourd'hui", category: "salary", offerId: ctx.offerId, ref: due,
+          message: `${fam} doit vous verser votre salaire aujourd'hui. Dès qu'elle l'indique, une alerte vous demandera de confirmer la réception.`,
+        }, now, stats);
+      }
+    }
+    // J+2 sans déclaration : relance des deux côtés (échéances mensuelles et hebdomadaires).
+    if (sched.frequency !== "session") {
+      const late = t.addDays(today, -2);
+      const isDue = salary.dueDatesBetween(sched, late, late).length > 0
+        && (!ctx.startDate || late > ctx.startDate) && !(ctx.endedAt && late > t.dateOf(ctx.endedAt));
+      if (isDue && !(await declaredFor(late))) {
+        const day = t.formatDay(late);
+        await remind(io, `salary-late:${ctx.contractId}:${late}`, ctx.familyId, {
+          title: "Salaire en retard", category: "salary", offerId: ctx.offerId, ref: late, priority: "high",
+          message: `Le salaire de ${who} était attendu le ${day}. Si vous l'avez déjà payé, appuyez sur « J'ai versé le salaire » dans l'écran Salaire ; sinon, prévenez ${who} dans le chat.`,
+        }, now, stats);
+        await remind(io, `salary-late-p:${ctx.contractId}:${late}`, ctx.providerId, {
+          title: "Salaire pas encore indiqué comme versé", category: "salary", offerId: ctx.offerId, ref: late,
+          message: `Votre salaire était attendu le ${day}. Parlez-en avec ${fam} dans le chat ; en cas de souci, contactez l'aide ISD.`,
+        }, now, stats);
+      }
+    }
+    // Versement déclaré par la famille, sans réponse du prestataire depuis 2 jours.
+    const waiting = await SalaryPayment.find({ contractId: ctx.contractId, status: "declared", declaredAt: { $lte: new Date(now.getTime() - 2 * t.DAY_MS) } }).select("_id dueDate").lean();
+    for (const p of waiting || []) {
+      await remind(io, `salary-confirm:${p._id}`, ctx.providerId, {
+        title: "Confirmez la réception de votre salaire", category: "salary", offerId: ctx.offerId, ref: p._id,
+        message: `${fam} indique avoir versé votre salaire (échéance du ${t.formatDay(p.dueDate)}). Ouvrez l'écran Salaire et appuyez sur « Oui, je l'ai reçu » ou sur « Je n'ai pas reçu ».`,
       }, now, stats);
     }
   }

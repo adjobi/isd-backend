@@ -493,49 +493,6 @@ describe("Photo de profil : lecture locale du texte et des QR", () => {
   });
 });
 
-describe("Réservations liées à une offre conclue : salaire de l'accord", () => {
-  afterEach(reset);
-  const bookingApp = () => {
-    const express = require("express");
-    const a = express();
-    a.use(express.json());
-    a.set("onlineUsers", new Map());
-    a.use("/api/bookings", require("../routes/bookingRoutes"));
-    return a;
-  };
-  const Booking = require("../models/Booking");
-
-  test("création : prix et unité pris de l'offre, jamais du client", async () => {
-    require("../routes/bookingRoutes").bookingLimiter.reset();
-    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000c7", role: "nanny" }));
-    mock.method(Offer, "findById", () => q({ _id: OFFER_ID, family: USER_ID, agreedPrice: 55000, agreedUnit: "day" }));
-    const create = mock.method(Booking, "create", async (d) => ({ _id: "b1", ...d }));
-    const res = await request(bookingApp()).post("/api/bookings").set("Authorization", `Bearer ${FAMILY}`)
-      .send({ providerId: "64b0000000000000000000c7", type: "nanny", city: "Abidjan", price: 60000, pricingType: "month", offerId: OFFER_ID });
-    assert.equal(res.status, 201, JSON.stringify(res.body));
-    assert.equal(create.mock.calls[0].arguments[0].price, 55000);
-    assert.equal(create.mock.calls[0].arguments[0].pricingType, "day");
-    assert.equal(new Booking({ familyId: USER_ID, providerId: USER_ID, serviceType: "nanny", city: "A", price: 1, pricingType: "day" }).validateSync()?.errors?.pricingType, undefined);
-    // Offre d'une autre famille : refus
-    mock.restoreAll();
-    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000c7", role: "nanny" }));
-    mock.method(Offer, "findById", () => q({ _id: OFFER_ID, family: ADMIN_ID, agreedPrice: 55000 }));
-    const other = await request(bookingApp()).post("/api/bookings").set("Authorization", `Bearer ${FAMILY}`).send({ providerId: "64b0000000000000000000c7", city: "Abidjan", offerId: OFFER_ID, price: 1 });
-    assert.equal(other.status, 404);
-  });
-
-  test("liste : salaire de l'accord affiché à la place du prix enregistré", async () => {
-    const rows = [{ _id: "b1", price: 60000, pricingType: "month", offerId: { _id: OFFER_ID, agreedPrice: 55000, agreedUnit: "month", family: USER_ID }, providerId: { firstName: "Aya", lastName: "Kouassi" } }];
-    const chainQ = { populate: () => chainQ, then: (r, j) => Promise.resolve(rows).then(r, j) };
-    mock.method(Booking, "find", () => chainQ);
-    const res = await request(bookingApp()).get("/api/bookings/family").set("Authorization", `Bearer ${FAMILY}`);
-    assert.equal(res.status, 200);
-    assert.equal(res.body[0].price, 55000);
-    assert.equal(res.body[0].offerId, OFFER_ID);
-    assert.equal(res.body[0].providerId.lastName, "K.");
-  });
-});
-
 describe("Connexion : mauvais profil", () => {
   afterEach(reset);
   test("403 avec code « wrong_role »", async () => {
@@ -702,47 +659,6 @@ describe("Revue de sécurité : photos (taille, illisible, file, concurrence)", 
   });
 });
 
-describe("Revue de sécurité : réservations (ancien parcours)", () => {
-  afterEach(reset);
-  const bookingApp = () => {
-    const express = require("express");
-    const a = express();
-    a.use(express.json());
-    a.use("/api/bookings", require("../routes/bookingRoutes"));
-    return a;
-  };
-  const Booking = require("../models/Booking");
-  const PROVIDER = "64b0000000000000000000c7";
-  const post = (token, body) => request(bookingApp()).post("/api/bookings").set("Authorization", `Bearer ${token}`).send(body);
-
-  test("familles seulement, vrai prestataire actif, textes contrôlés et comptés", async () => {
-    require("../routes/bookingRoutes").bookingLimiter.reset();
-    const create = mock.method(Booking, "create", async (d) => ({ _id: "b1", ...d }));
-    const base = { providerId: PROVIDER, city: "Abidjan", price: 50000 };
-    assert.equal((await post(NANNY, base)).status, 403);
-    mock.method(User, "findById", () => q({ _id: PROVIDER, role: "family" }));
-    assert.equal((await post(FAMILY, base)).status, 400);
-    assert.equal((await post(FAMILY, { ...base, providerId: "x" })).status, 400);
-    mock.restoreAll();
-    mock.method(Booking, "create", create.mock.restore ? async (d) => ({ _id: "b1", ...d }) : create);
-    mock.method(User, "findById", () => q({ _id: PROVIDER, role: "nanny", banPending: true }));
-    assert.equal((await post(FAMILY, base)).status, 400, "compte en attente de bannissement");
-    mock.restoreAll();
-    const create2 = mock.method(Booking, "create", async (d) => ({ _id: "b1", ...d }));
-    mock.method(User, "findById", () => q({ _id: PROVIDER, role: "nanny" }));
-    counter({});
-    quiet();
-    let res = await post(FAMILY, { ...base, description: "Écrivez-moi : aya@gmail.com" });
-    assert.equal(res.status, 400);
-    assert.equal(res.body.moderation.refused, true);
-    res = await post(FAMILY, { ...base, description: "Garde le soir, appelez le 0709102524" });
-    assert.equal(res.status, 201, JSON.stringify(res.body));
-    assert.equal(create2.mock.calls[0].arguments[0].description, "Garde le soir, appelez le •••");
-    assert.equal(create2.mock.calls[0].arguments[0].serviceType, "nanny");
-    assert.equal(res.body.moderation.masked, true);
-  });
-});
-
 describe("Revue de sécurité : comptes fermés hors des recherches", () => {
   afterEach(reset);
   test("recherche des familles, vitrine publique et proposition directe excluent bannis et ban_pending", async () => {
@@ -896,24 +812,6 @@ describe("Révision 3 : faux positifs, erreurs de validation, extraits, message 
     assert.equal(res.status, 400);
     assert.equal(res.body.moderation, undefined);
     assert.equal(fn.mock.callCount(), 0);
-    mock.restoreAll();
-    const fn2 = counter({});
-    quiet();
-    mock.method(User, "findById", () => q({ _id: "64b0000000000000000000c7", role: "nanny" }));
-    require("../routes/bookingRoutes").bookingLimiter.reset();
-    const express = require("express");
-    const a = express();
-    a.use(express.json());
-    a.use("/api/bookings", require("../routes/bookingRoutes"));
-    const post = (body) => request(a).post("/api/bookings").set("Authorization", `Bearer ${FAMILY}`).send(body);
-    res = await post({ providerId: "64b0000000000000000000c7", city: "Abidjan", price: 12, description: "Appelez le 0709102524" });
-    assert.equal(res.status, 400);
-    assert.equal(res.body.moderation, undefined);
-    assert.equal(fn2.mock.callCount(), 0);
-    res = await post({ providerId: "64b0000000000000000000c7", city: "Abidjan", price: 12, description: "Écrivez-moi : aya@gmail.com" });
-    assert.equal(res.status, 400);
-    assert.equal(res.body.moderation.refused, true, "le refus de coordonnées reste compté");
-    assert.equal(fn2.mock.callCount(), 1);
   });
 
   test("extrait : numéro réparti entre plusieurs champs jamais lisible une fois réuni", () => {

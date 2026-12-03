@@ -4,7 +4,9 @@ API de la plateforme ISD (familles, nounous, répétiteurs).
 L'application mobile est dans ~/isd-mobile (React Native / Expo).
 
 ## Modèles existants
-- Nanny.js : champs dont hourlyRate, rating, experienceYears
+- User.js : familles et prestataires (role "family" | "nanny" | "tutor") ; tarif du prestataire :
+  pricingType ("hour" | "session" | "day" | "month") et pricingAmount (fourchettes : validators/salary.js),
+  rating = moyenne des avis publiés (MissionReview)
 - Offer.js : serviceType enum "nanny" | "tutor"
 
 ## Règles de code

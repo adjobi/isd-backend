@@ -3,7 +3,6 @@
 // Base en mémoire (test/support/memoryDb.js) : aucune connexion à MongoDB.
 const { test, describe, afterEach, mock } = require("node:test");
 const assert = require("node:assert/strict");
-const express = require("express");
 const request = require("supertest");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
@@ -18,9 +17,9 @@ const { limiters } = require("../routes/offerRoutes");
 const M = (n) => require(`../models/${n}`);
 const { ChatSession, ChatMessage } = require("../models/Chat");
 const [Invoice, Contract, User, Notification, AdminLog, TrustCheck, Offer, MissionCalendar, PlanException, Absence, CheckIn, CalendarPreference,
-  ReminderLog, SchedulerLock, MissionTask, TaskOccurrence, DailyLog, SalaryPayment, SchoolEntry, SchoolReport, ChildSheet, IdentityCheck, MissionReview, Booking] = [
+  ReminderLog, SchedulerLock, MissionTask, TaskOccurrence, DailyLog, SalaryPayment, SchoolEntry, SchoolReport, ChildSheet, IdentityCheck, MissionReview] = [
   "Invoice", "Contract", "User", "Notification", "AdminLog", "TrustCheck", "Offer", "MissionCalendar", "PlanException", "Absence", "CheckIn", "CalendarPreference",
-  "ReminderLog", "SchedulerLock", "MissionTask", "TaskOccurrence", "DailyLog", "SalaryPayment", "SchoolEntry", "SchoolReport", "ChildSheet", "IdentityCheck", "MissionReview", "Booking",
+  "ReminderLog", "SchedulerLock", "MissionTask", "TaskOccurrence", "DailyLog", "SalaryPayment", "SchoolEntry", "SchoolReport", "ChildSheet", "IdentityCheck", "MissionReview",
 ].map(M);
 const MODELS = [Invoice, Contract, User, Notification, AdminLog, TrustCheck, Offer, MissionCalendar, PlanException, Absence, CheckIn, CalendarPreference,
   ReminderLog, SchedulerLock, MissionTask, TaskOccurrence, DailyLog, SalaryPayment, SchoolEntry, SchoolReport, ChildSheet, IdentityCheck, MissionReview, ChatSession, ChatMessage];
@@ -29,9 +28,6 @@ const emitted = [];
 const io = { to: (room) => ({ emit: (event, data) => emitted.push({ room, event, data }) }) };
 const app = buildApp();
 app.set("io", io);
-const bookingApp = express();
-bookingApp.use(express.json());
-bookingApp.use("/api/bookings", require("../routes/bookingRoutes"));
 
 const FAMILY = "64b0000000000000000000a1";
 const NANNY = "64b0000000000000000000c1";
@@ -283,18 +279,6 @@ describe("Barrière « avant de postuler » (403 trust_contacts_required)", () =
     }
     assert.equal(salary.saves, 0);
     assert.equal(salary.status, "open");
-  });
-
-  test("réservation : accepter est bloqué sans contacts, refuser reste possible", async () => {
-    setup({ contacts: null });
-    const booking = { _id: "64b0000000000000000000aa", providerId: NANNY, familyId: FAMILY, status: "pending", saves: 0, async save() { this.saves += 1; } };
-    mock.method(Booking, "findById", async () => booking);
-    const r = await as(NANNY, "put", `/api/bookings/${booking._id}/action`, { status: "accepted" }, bookingApp);
-    assert.equal(r.status, 403);
-    assert.equal(r.body.code, "trust_contacts_required");
-    assert.equal(booking.saves, 0);
-    const no = await as(NANNY, "put", `/api/bookings/${booking._id}/action`, { status: "rejected" }, bookingApp);
-    assert.equal(no.status, 200);
   });
 });
 

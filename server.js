@@ -23,7 +23,6 @@ const { jsonParsers, bodyErrorHandler } = require("./middleware/bodyParsing");
 // ROUTES
 // =====================
 const authRoutes = require("./routes/authRoutes");
-const bookingRoutes = require("./routes/bookingRoutes");
 const nannyRoutes = require("./routes/nannyRoutes");
 const offerRoutes = require("./routes/offerRoutes");
 const chatRoutes = require("./routes/chatRoutes");
@@ -94,7 +93,6 @@ app.set("onlineUsers", onlineUsers);
 // =====================
 app.use("/api/auth", authRoutes);
 app.use("/api/auth", require("./routes/twoFactorRoutes"));
-app.use("/api/bookings", bookingRoutes);
 app.use("/api/nannies", nannyRoutes);
 app.use("/api/offers", offerRoutes);
 if (notificationRoutes) {

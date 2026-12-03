@@ -8,8 +8,6 @@ const User = require("../models/User");
 const Invoice = require("../models/Invoice");
 const Offer = require("../models/Offer");
 const Contract = require("../models/Contract");
-const Booking = require("../models/Booking");
-const BookingReview = require("../models/BookingReview");
 const MissionReview = require("../models/MissionReview");
 const Notification = require("../models/Notification");
 const Report = require("../models/Report");
@@ -25,17 +23,6 @@ const IdentityCheck = require("../models/IdentityCheck");
 const { tokenFor, buildApp } = require("./helpers");
 
 const app = buildApp();
-const bookingApp = (() => {
-  const express = require("express");
-  const a = express();
-  a.use(express.json());
-  a.use("/api/bookings", require("../routes/bookingRoutes"));
-  return a;
-})();
-const asBooking = (method, url, token, body) => {
-  const r = request(bookingApp)[method](url).set("Authorization", `Bearer ${token}`);
-  return body ? r.send(body) : r;
-};
 const FAMILY_ID = "64b0000000000000000000a8";
 const PROVIDER_ID = "64b0000000000000000000c8";
 const OTHER_ID = "64b0000000000000000000d8";
@@ -236,24 +223,6 @@ describe("Révision 4 : avis (publics) — refus, tentative comptée, anciens av
     assert.equal(res.status, 201, JSON.stringify(res.body));
   });
 
-  test("réservation : avis avec coordonnées → 400 compté ; seulement par les parties", async () => {
-    const booking = { _id: "b1", familyId: FAMILY_ID, providerId: PROVIDER_ID, status: "completed", async save() {} };
-    mock.method(Booking, "findById", async () => booking);
-    const create = mock.method(BookingReview, "create", async (d) => d);
-    const fn = counter();
-    quiet();
-    assert.equal((await asBooking("post", "/api/bookings/b1/review", OTHER, { rating: 5, comment: "aya@gmail.com" })).status, 403);
-    assert.equal(fn.mock.callCount(), 0);
-    let res = await asBooking("post", "/api/bookings/b1/review", FAMILY, { rating: 5, comment: "Appelez le zéro VII zéro VII 12 XXXIV 56" });
-    assert.equal(res.status, 400);
-    assert.equal(res.body.moderation.refused, true);
-    assert.equal(fn.mock.callCount(), 1);
-    assert.equal(create.mock.callCount(), 0);
-    res = await asBooking("post", "/api/bookings/b1/review", FAMILY, { rating: 4, comment: "Très ponctuelle" });
-    assert.equal(res.status, 201, JSON.stringify(res.body));
-    assert.equal(create.mock.calls[0].arguments[0].comment, "Très ponctuelle");
-  });
-
   test("vitrine et mission : anciens avis avec coordonnées jamais affichés", async () => {
     mock.method(MissionReview, "find", () => q([
       { rating: 5, comment: "Appelez-la au 0701020304, top", serviceType: "nanny", createdAt: new Date(), family: { firstName: "Marie", lastName: "Yao" }, provider: { firstName: "Awa", lastName: "Koné" } },
@@ -268,7 +237,7 @@ describe("Révision 4 : avis (publics) — refus, tentative comptée, anciens av
   });
 });
 
-describe("Révision 4 : remplacement, réservations, champs exemptés", () => {
+describe("Révision 4 : remplacement, champs exemptés", () => {
   afterEach(reset);
   const paidInvoice = () => ({ _id: "64b0000000000000000000e8", offerId: OFFER_ID, family: FAMILY_ID, provider: PROVIDER_ID, status: "paid",
     guaranteeUntil: new Date(Date.now() + 10 * DAY), reference: "ISD-R4", async save() {} });
@@ -304,28 +273,6 @@ describe("Révision 4 : remplacement, réservations, champs exemptés", () => {
     assert.equal(res.status, 201, JSON.stringify(res.body));
     assert.equal(res.body.moderation, undefined);
     assert.equal(fn.mock.callCount(), 0);
-  });
-
-  test("réservation : seul le prestataire répond à une demande en attente ; parties seulement pour démarrer / terminer", async () => {
-    const booking = { _id: "b2", familyId: FAMILY_ID, providerId: PROVIDER_ID, status: "pending", saves: 0, async save() { this.saves += 1; } };
-    mock.method(Booking, "findById", async () => booking);
-    // Nounou avec ses deux contacts de confiance (barrière testée dans test/trust-contacts.test.js).
-    mock.method(require("../services/trustContacts"), "loadNanny", async () => ({
-      role: "nanny", trustContactsConsentAt: new Date(),
-      trustContacts: [{ _id: "c1", firstName: "Aya", lastName: "Koné", phone: "+2250711111111", relation: "sibling" }, { _id: "c2", firstName: "Paul", lastName: "Traoré", phone: "+2250522222222", relation: "parent" }],
-    }));
-    assert.equal((await asBooking("put", "/api/bookings/b2/action", OTHER, { status: "accepted" })).status, 403);
-    assert.equal((await asBooking("put", "/api/bookings/b2/action", FAMILY, { status: "accepted" })).status, 403);
-    assert.equal((await asBooking("put", "/api/bookings/b2/action", NANNY, { status: "completed" })).status, 400);
-    assert.equal((await asBooking("put", "/api/bookings/b2/start", NANNY)).status, 409);
-    assert.equal((await asBooking("put", "/api/bookings/b2/action", NANNY, { status: "accepted" })).status, 200);
-    assert.equal(booking.status, "accepted");
-    assert.equal((await asBooking("put", "/api/bookings/b2/action", NANNY, { status: "rejected" })).status, 409);
-    assert.equal((await asBooking("put", "/api/bookings/b2/start", OTHER)).status, 403);
-    assert.equal((await asBooking("put", "/api/bookings/b2/complete", OTHER)).status, 403);
-    assert.equal((await asBooking("put", "/api/bookings/b2/start", FAMILY)).status, 200);
-    assert.equal((await asBooking("put", "/api/bookings/b2/complete", NANNY)).status, 200);
-    assert.equal(booking.status, "completed");
   });
 
   test("exempté : demande au support (lue par l'équipe ISD seulement) — jamais comptée", async () => {

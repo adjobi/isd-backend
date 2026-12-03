@@ -74,11 +74,7 @@ const server = http.createServer(app);
 // =====================
 // SOCKET.IO
 // =====================
-const io = new Server(server, {
-  cors: {
-    origin: allowedOrigins,
-  },
-});
+const io = new Server(server, initSocket.socketOptions(allowedOrigins));
 
 // SAFE INIT SOCKET
 let onlineUsers = new Map();

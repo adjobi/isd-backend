@@ -9,6 +9,33 @@ const { participantRole, otherRole, room, idOf } = require("../services/chat");
 const sanctions = require("../services/sanctions");
 
 const onlineUsers = new Map(); // userId -> socket.id (dernière connexion)
+const userSockets = new Map(); // userId -> Map(socket.id -> socket), dans l'ordre de connexion
+
+// Limites contre les abus : connexions simultanées par compte (au-delà, la plus ancienne est
+// fermée, pour ne pas bloquer une reconnexion) et demandes « rejoindre » par connexion.
+const MAX_SOCKETS_PER_USER = 5;
+const JOIN_LIMIT = Object.freeze({ max: 20, windowMs: 60 * 1000 });
+const JOIN_LIMIT_MESSAGE = "Trop de demandes, réessayez dans un instant.";
+
+// Options du serveur Socket.io. L'app n'utilise que le WebSocket (pas de long-polling) ; les
+// messages passent par l'API HTTP, le socket ne reçoit que de petits événements.
+function socketOptions(origins) {
+  return {
+    cors: { origin: origins },
+    transports: ["websocket"],
+    maxHttpBufferSize: 16 * 1024,
+    connectTimeout: 10 * 1000,
+  };
+}
+
+// Fenêtre glissante : true si la demande est permise (et comptée).
+function allowJoin(socket, now = Date.now()) {
+  const recent = (socket.data.joinTimes || []).filter((t) => now - t < JOIN_LIMIT.windowMs);
+  const ok = recent.length < JOIN_LIMIT.max;
+  if (ok) recent.push(now);
+  socket.data.joinTimes = recent;
+  return ok;
+}
 const isProviderRole = (role) => role === "nanny" || role === "tutor";
 const rawId = (payload) => (payload && typeof payload === "object" ? payload.sessionId || payload.offerId : payload);
 
@@ -69,9 +96,18 @@ function initSocket(io) {
     const userId = socket.data.userId;
     onlineUsers.set(userId, socket.id);
     socket.join(`user:${userId}`);
+    let mine = userSockets.get(userId);
+    if (!mine) userSockets.set(userId, (mine = new Map()));
+    mine.set(socket.id, socket);
+    for (const [id, old] of mine) {
+      if (mine.size <= MAX_SOCKETS_PER_USER) break;
+      mine.delete(id);
+      old.disconnect(true);
+    }
 
     socket.on("chat:join", async (payload, ack) => {
       const reply = typeof ack === "function" ? ack : () => {};
+      if (!allowJoin(socket)) return reply({ ok: false, message: JOIN_LIMIT_MESSAGE });
       try {
         const session = await resolveSession(payload, { id: userId, role: socket.data.role });
         const role = participantRole(session, userId);
@@ -104,6 +140,8 @@ function initSocket(io) {
     socket.on("disconnect", () => {
       for (const sessionId of [...socket.data.chats.keys()]) leave(socket, sessionId);
       if (onlineUsers.get(userId) === socket.id) onlineUsers.delete(userId);
+      const set = userSockets.get(userId);
+      if (set) { set.delete(socket.id); if (!set.size) userSockets.delete(userId); }
     });
   });
 
@@ -112,3 +150,6 @@ function initSocket(io) {
 
 module.exports = initSocket;
 module.exports.resolveSession = resolveSession;
+module.exports.socketOptions = socketOptions;
+module.exports.MAX_SOCKETS_PER_USER = MAX_SOCKETS_PER_USER;
+module.exports.JOIN_LIMIT = JOIN_LIMIT;

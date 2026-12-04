@@ -749,7 +749,17 @@ describe("Revue de sécurité : facture", () => {
     assert.equal(after.amount, 11000);
     const during = await payment.refreshInvoice(inv({ createdAt: new Date("2026-11-01T00:00:00Z"), breakdown: { agreedPrice: 60000, unit: "month", kind: "percent", rate: 0.15 } }));
     assert.equal(during.breakdown.rate, 0.15);
-    assert.equal(during.amount, computeFee({ agreedPrice: 55000, unit: "month", duration: "long" }, { ...DEFAULT_PRICING, rate: 0.15 }, new Date("2026-11-01")).amount);
+    assert.equal(during.amount, computeFee({ agreedPrice: 55000, unit: "month", duration: "long" }, { ...DEFAULT_PRICING, mode: "percent", rate: 0.15 }, new Date("2026-11-01")).amount);
+  });
+
+  test("facture au forfait : le salaire change, le forfait d'origine reste", async () => {
+    mock.method(Offer, "findById", () => q({ agreedPrice: 90000, agreedUnit: "month", duration: "long" }));
+    mock.method(ChatSession, "findOne", async () => null);
+    mock.method(require("../models/Setting"), "findOne", () => q({ value: { flatFee: 20000 } })); // forfait relevé depuis
+    const flat = await payment.refreshInvoice(inv({ createdAt: new Date("2027-06-01T00:00:00Z"), amount: 10000, breakdown: { agreedPrice: 60000, unit: "month", kind: "flat", baseFee: 10000 } }));
+    assert.equal(flat.breakdown.agreedPrice, 90000);
+    assert.equal(flat.breakdown.kind, "flat");
+    assert.equal(flat.amount, 10000);
   });
 
   test("lecture par le prestataire : jamais d'écriture", async () => {

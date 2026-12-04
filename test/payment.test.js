@@ -68,27 +68,40 @@ const paidEffects = () => {
 
 describe("Calcul des frais", () => {
   const P = { ...DEFAULT_PRICING, launchUntil: null };
-  test("20 % du premier mois, arrondi à la centaine", () => {
-    assert.equal(computeFee({ agreedPrice: 60000, unit: "month", duration: "long" }, P).amount, 12000);
-    assert.equal(computeFee({ agreedPrice: 45500, unit: "month", duration: "long" }, P).amount, 9100);
+  test("forfait unique : même montant quel que soit le salaire, l'unité, le service ou la durée", () => {
+    for (const args of [
+      { agreedPrice: 60000, unit: "month", duration: "long" },
+      { agreedPrice: 250000, unit: "month", duration: "long" },
+      { agreedPrice: 5000, unit: "session", duration: "long" },
+      { agreedPrice: 3000, unit: "hour", duration: "short" },
+      { agreedPrice: 0, unit: "day", duration: "short" },
+    ]) {
+      const fee = computeFee(args, P);
+      assert.equal(fee.amount, 10000, JSON.stringify(args));
+      assert.equal(fee.kind, "flat");
+      assert.equal(fee.rate, 0);
+    }
+    assert.equal(computeFee({ agreedPrice: 60000, unit: "month" }, { ...P, flatFee: 15000 }).amount, 15000, "forfait réglé par l'équipe");
   });
-  test("estimation mensuelle selon l'unité, minimum appliqué", () => {
-    assert.equal(computeFee({ agreedPrice: 5000, unit: "session", duration: "long" }, P).amount, 8000);
-    assert.equal(computeFee({ agreedPrice: 3000, unit: "hour", duration: "long" }, P).amount, 9600);
-    assert.equal(computeFee({ agreedPrice: 10000, unit: "month", duration: "long" }, P).amount, 3000);
-  });
-  test("forfait courte durée, offre de lancement, remplacement offert", () => {
-    assert.equal(computeFee({ agreedPrice: 60000, unit: "month", duration: "short" }, P).amount, 3000);
+  test("offre de lancement sur le forfait, remplacement offert", () => {
     const launch = computeFee({ agreedPrice: 60000, unit: "month", duration: "long" }, { ...P, launchUntil: "2099-12-31" });
-    assert.equal(launch.amount, 6000);
-    assert.equal(launch.discount, 6000);
+    assert.equal(launch.baseFee, 10000);
+    assert.equal(launch.discount, 5000);
+    assert.equal(launch.amount, 5000);
+    assert.equal(computeFee({ agreedPrice: 60000, unit: "month", duration: "short" }, { ...P, launchUntil: "2099-12-31" }).amount, 5000, "courte durée : même forfait");
     assert.equal(computeFee({ agreedPrice: 60000, unit: "month", duration: "long", waived: true }, P).amount, 0);
   });
+  test("ancienne facture au pourcentage : recalculée avec son mode d'origine", () => {
+    const old = { ...P, mode: "percent", rate: 0.2 };
+    assert.equal(computeFee({ agreedPrice: 60000, unit: "month" }, old).amount, 12000);
+    assert.equal(computeFee({ agreedPrice: 10000, unit: "month" }, old).amount, 3000, "minimum");
+    assert.equal(computeFee({ agreedPrice: 60000, unit: "month" }, old).kind, "percent");
+  });
   test("réglages administrateur validés", () => {
-    assert.ok(validatePricing({ ratePercent: 80, minFee: 1, shortFlat: 1, launchDiscountPercent: 0, guaranteeDays: 30, launchUntil: null }).errors.ratePercent);
-    const ok = validatePricing({ ratePercent: 20, minFee: 3000, shortFlat: 3000, launchDiscountPercent: 50, guaranteeDays: 30, launchUntil: "2027-02-28" });
-    assert.equal(ok.value.rate, 0.2);
-    assert.equal(ok.value.launchDiscount, 0.5);
+    assert.ok(validatePricing({ flatFee: -1, launchDiscountPercent: 0, guaranteeDays: 30, launchUntil: null }).errors.flatFee);
+    assert.ok(validatePricing({ flatFee: "10000", launchDiscountPercent: 0, guaranteeDays: 30, launchUntil: null }).errors.flatFee, "nombre requis");
+    const ok = validatePricing({ flatFee: 10000, launchDiscountPercent: 50, guaranteeDays: 30, launchUntil: "2027-02-28" });
+    assert.deepEqual(ok.value, { flatFee: 10000, launchDiscount: 0.5, launchUntil: "2027-02-28", guaranteeDays: 30 });
   });
 });
 
@@ -249,15 +262,16 @@ describe("Validation par un administrateur", () => {
     users();
     mock.method(Setting, "findOne", () => q(null));
     const res = await as("get", "/api/admin/settings/pricing", ADMIN);
-    assert.equal(res.body.ratePercent, 20);
+    assert.equal(res.body.flatFee, 10000);
+    assert.equal(res.body.ratePercent, undefined, "plus de pourcentage");
     const upsert = mock.method(Setting, "findOneAndUpdate", async () => ({}));
-    assert.equal((await as("put", "/api/admin/settings/pricing", ADMIN, { ratePercent: 99 })).status, 400);
-    const ok = await as("put", "/api/admin/settings/pricing", ADMIN, { ratePercent: 15, minFee: 2000, shortFlat: 2000, launchDiscountPercent: 0, guaranteeDays: 30, launchUntil: null });
+    assert.equal((await as("put", "/api/admin/settings/pricing", ADMIN, { flatFee: 500000 })).status, 400);
+    const ok = await as("put", "/api/admin/settings/pricing", ADMIN, { flatFee: 12000, launchDiscountPercent: 0, guaranteeDays: 30, launchUntil: null });
     assert.equal(ok.status, 200);
-    assert.equal(upsert.mock.calls[0].arguments[1].$set.value.rate, 0.15);
+    assert.equal(upsert.mock.calls[0].arguments[1].$set.value.flatFee, 12000);
     assert.equal(logs.mock.callCount(), 1);
     assert.equal(logs.mock.calls[0].arguments[0].action, "pricing_updated");
-    assert.equal(logs.mock.calls[0].arguments[0].details.before.ratePercent, 20);
+    assert.equal(logs.mock.calls[0].arguments[0].details.before.flatFee, 10000);
   });
 });
 

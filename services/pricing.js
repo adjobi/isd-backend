@@ -1,16 +1,18 @@
-// Tarifs ISD : frais de mise en relation payés une fois par la famille.
+// Tarifs ISD : frais de mise en relation payés une fois par la famille, sous forme d'un FORFAIT
+// unique (même montant pour toute mise en relation : nounou ou répétiteur, longue ou courte durée).
 // Valeurs par défaut ci-dessous, modifiables par un administrateur (collection settings, clé "pricing").
 const Setting = require("../models/Setting");
 
 const DEFAULT_PRICING = {
-  rate: 0.2, // 20 % du premier mois
-  minFee: 3000, // FCFA
-  shortFlat: 3000, // mission courte / ponctuelle : forfait
+  flatFee: 10000, // forfait de mise en relation (FCFA)
   launchDiscount: 0.5, // offre de lancement : -50 %
   launchUntil: "2027-02-28", // inclus ; null = pas d'offre
   guaranteeDays: 30,
-  // Estimation d'un mois à partir de l'unité du tarif convenu
-  monthlyFactor: { month: 1, day: 20, session: 8, hour: 16 }, // heure : ~4 h par semaine
+  // Ancien barème au pourcentage : sert UNIQUEMENT à recalculer une facture créée avant le forfait
+  // (kind "percent"), qui garde son mode de calcul d'origine (services/payment.js, refreshInvoice).
+  rate: 0.2,
+  minFee: 3000,
+  monthlyFactor: { month: 1, day: 20, session: 8, hour: 16 },
 };
 
 const round100 = (n) => Math.round(n / 100) * 100;
@@ -29,32 +31,34 @@ const launchActive = (pricing, now = new Date()) =>
   !!pricing.launchUntil && pricing.launchDiscount > 0 && now <= new Date(`${pricing.launchUntil}T23:59:59.999Z`);
 
 // Calcule le montant de la facture et son détail.
-function computeFee({ agreedPrice, unit, duration, waived }, pricing, now = new Date()) {
+// pricing.mode === "percent" : ancien calcul, réservé aux factures créées avant le forfait.
+function computeFee({ agreedPrice, unit, waived }, pricing, now = new Date()) {
   const price = Number(agreedPrice) || 0;
-  const u = pricing.monthlyFactor[unit] ? unit : "month";
+  const factors = { ...DEFAULT_PRICING.monthlyFactor, ...(pricing.monthlyFactor || {}) };
+  const u = factors[unit] ? unit : "month";
   if (waived) {
     return { agreedPrice: price, unit: u, monthlyEstimate: 0, rate: 0, kind: "waived", baseFee: 0, discount: 0, discountLabel: "Garantie de remplacement", amount: 0 };
   }
-  let kind;
-  let baseFee;
+  let kind = "flat";
+  let baseFee = pricing.flatFee ?? DEFAULT_PRICING.flatFee;
   let monthlyEstimate = 0;
-  if (duration === "short") {
-    kind = "flat";
-    baseFee = pricing.shortFlat;
-  } else {
+  if (pricing.mode === "percent") {
+    // Ancienne facture au pourcentage du premier mois (les anciennes missions courtes, elles,
+    // portaient déjà un forfait : kind "flat").
     kind = "percent";
-    monthlyEstimate = price * pricing.monthlyFactor[u];
-    baseFee = Math.max(pricing.minFee, round100(monthlyEstimate * pricing.rate));
+    monthlyEstimate = price * factors[u];
+    baseFee = Math.max(pricing.minFee ?? DEFAULT_PRICING.minFee, round100(monthlyEstimate * (pricing.rate ?? DEFAULT_PRICING.rate)));
   }
   const discount = launchActive(pricing, now) ? round100(baseFee * pricing.launchDiscount) : 0;
   return {
-    agreedPrice: price, unit: u, monthlyEstimate, rate: kind === "percent" ? pricing.rate : 0, kind, baseFee,
+    agreedPrice: price, unit: u, monthlyEstimate, rate: kind === "percent" ? (pricing.rate ?? DEFAULT_PRICING.rate) : 0, kind,
+    baseFee,
     discount, discountLabel: discount ? `Offre de lancement -${Math.round(pricing.launchDiscount * 100)} %` : null,
     amount: Math.max(0, baseFee - discount),
   };
 }
 
-// Validation des réglages saisis par un administrateur (pourcentages en %).
+// Validation des réglages saisis par un administrateur (forfait en FCFA, réduction en %).
 function validatePricing(body) {
   const errors = {};
   const v = {};
@@ -63,9 +67,7 @@ function validatePricing(body) {
     if (typeof x !== "number" || !Number.isFinite(x) || x < min || x > max) errors[k] = `${label} : entre ${min} et ${max}`;
     return x;
   };
-  const ratePct = num("ratePercent", 1, 50, "Commission (%)");
-  const minFee = num("minFee", 0, 100000, "Minimum (FCFA)");
-  const shortFlat = num("shortFlat", 0, 100000, "Forfait courte durée (FCFA)");
+  const flatFee = num("flatFee", 0, 200000, "Forfait de mise en relation (FCFA)");
   const discountPct = num("launchDiscountPercent", 0, 90, "Réduction de lancement (%)");
   const guaranteeDays = num("guaranteeDays", 0, 90, "Garantie (jours)");
   const until = body?.launchUntil;
@@ -73,9 +75,7 @@ function validatePricing(body) {
     errors.launchUntil = "Date de fin AAAA-MM-JJ (ou vide)";
   }
   if (Object.keys(errors).length) return { errors };
-  v.rate = Math.round(ratePct * 100) / 10000;
-  v.minFee = Math.round(minFee);
-  v.shortFlat = Math.round(shortFlat);
+  v.flatFee = Math.round(flatFee);
   v.launchDiscount = Math.round(discountPct * 100) / 10000;
   v.launchUntil = until;
   v.guaranteeDays = Math.round(guaranteeDays);

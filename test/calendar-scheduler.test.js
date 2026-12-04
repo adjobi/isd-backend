@@ -186,6 +186,20 @@ describe("Planificateur du calendrier", () => {
     assert.ok(titles(PROVIDER).includes("Votre salaire est attendu aujourd'hui"));
   });
 
+  test("solde de fin de mission : rappels à J-2 et le dernier jour travaillé, même hors échéance habituelle", async () => {
+    // Échéance le 2 ; fin convenue : dernier jour le 17 décembre (fin à minuit le 18).
+    setup({ contract: { endedAt: new Date("2026-12-18T00:00:00Z"), endReason: "mutual" } });
+    setSalary();
+    await run("2026-12-15T08:00:00Z");
+    assert.ok(titles(FAMILY).includes("Salaire à verser dans 2 jours"));
+    await run("2026-12-17T08:00:00Z");
+    assert.ok(titles(FAMILY).includes("Salaire à verser aujourd'hui"));
+    assert.ok(titles(PROVIDER).includes("Votre salaire est attendu aujourd'hui"));
+    const n = db.all(Notification).find((x) => x.title === "Salaire à verser aujourd'hui");
+    assert.match(n.message, /jeudi 17 décembre/);
+    assert.doesNotMatch(n.message, /\d{2}[\s\u00a0\u202f.]?\d{3}/, "jamais de montant");
+  });
+
   test("le jour J, le prestataire sait que son salaire est attendu et ce qui va suivre", async () => {
     setup();
     setSalary();

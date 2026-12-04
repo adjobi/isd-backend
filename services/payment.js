@@ -75,10 +75,13 @@ async function refreshInvoice(invoice, io) {
     const offer = await Offer.findById(invoice.offerId).select("agreedPrice agreedUnit duration feeWaived").lean();
     if (!offer?.agreedPrice || offer.feeWaived) return invoice;
     const b = invoice.breakdown || {};
-    // Barème de la facture d'origine : taux qu'elle portait, et offre de lancement évaluée à SA
-    // date de création (jamais une promotion gagnée ou perdue entre-temps).
+    // Barème de la facture d'origine : une facture créée au pourcentage le reste (avec son taux),
+    // et l'offre de lancement est évaluée à SA date de création (jamais une promotion gagnée ou
+    // perdue entre-temps). Le forfait, lui, ne dépend pas du salaire.
     const current = await getPricing();
-    const pricing = { ...current, ...(b.kind === "percent" && b.rate > 0 ? { rate: b.rate } : {}) };
+    const pricing = b.kind === "percent" ? { ...current, mode: "percent", ...(b.rate > 0 ? { rate: b.rate } : {}) }
+      : b.kind === "flat" && b.baseFee > 0 ? { ...current, flatFee: b.baseFee } // forfait d'origine
+        : current;
     const at = invoice.createdAt ? new Date(invoice.createdAt) : new Date();
     const fee = computeFee({ agreedPrice: offer.agreedPrice, unit: offer.agreedUnit || b.unit || "month", duration: offer.duration, waived: false }, pricing, at);
     if (fee.agreedPrice === b.agreedPrice && fee.unit === b.unit) return invoice;

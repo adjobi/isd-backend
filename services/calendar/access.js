@@ -84,7 +84,7 @@ function missionInfo(ctx, colorIndex = 0) {
   const desc = String(terms.description || "").replace(/\s+/g, " ").trim();
   return {
     offerId: ctx.offerId, contractId: ctx.contractId, role: ctx.role, serviceType: ctx.serviceType, state: ctx.state,
-    endedAt: ctx.endedAt, startDate: ctx.startDate, colorIndex,
+    endedAt: ctx.endedAt, lastDay: t.lastDayOf(ctx.endedAt), startDate: ctx.startDate, colorIndex,
     title: desc.length > 60 ? `${desc.slice(0, 59)}…` : desc,
     other: { firstName: other?.firstName || "", lastName: other?.lastName || "" },
     ...(ctx.role === "provider" ? { familyLabel: familyLabel(terms.family) } : {}),

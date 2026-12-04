@@ -11,6 +11,7 @@ const IdentityCheck = require("../models/IdentityCheck");
 const TrustCheck = require("../models/TrustCheck");
 const { reviewOpensAt } = require("./reviews");
 const { stageOf, turnOf, lastBy } = require("./applications");
+const { lastDayOf } = require("./calendar/time");
 const trust = require("./trustContacts");
 const { stateOf, bothAccepted } = require("./engagement");
 
@@ -177,7 +178,7 @@ async function pendingActions(userId, tokenRole) {
     if (t?.status === "proposed" && t.by !== myRole) {
       add({
         kind: "end_response", params, at: t.requestedAt,
-        title: `${other} propose de terminer la mission le ${formatDay(t.effectiveAt)}`,
+        title: `${other} propose de terminer la mission le ${formatDay(`${lastDayOf(t.effectiveAt)}T12:00:00Z`)} (dernier jour)`,
         text: "Acceptez ou refusez cette proposition.", cta: "Répondre", route: "Mission",
       });
     }

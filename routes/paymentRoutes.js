@@ -12,6 +12,9 @@ const Notification = require("../models/Notification");
 const Report = require("../models/Report");
 const MissionReview = require("../models/MissionReview");
 const chat = require("../services/chat");
+const { lastDayOf } = require("../services/calendar/time");
+// Dernier jour travaillé, en toutes lettres (la mission prend fin à minuit, à la fin de ce jour).
+const lastDayLabel = (at) => chat.formatDay(`${lastDayOf(at)}T00:00:00Z`);
 const { maskName, hidePendingPhoto } = require("../utils/names");
 const payment = require("../services/payment");
 const cinetpay = require("../services/cinetpay");
@@ -518,8 +521,8 @@ function lockedContract(c, invoice, now) {
   const t = c.termination;
   return {
     _id: c._id, offerId: c.offerId, state: "ended", locked: true,
-    endedAt: c.endedAt, endReason: c.endReason || null, endedBy: c.endedBy || null,
-    termination: t ? { mode: t.mode, by: t.by, reasonLabel: engagement.REASON_LABELS[t.reason] || "", effectiveAt: t.effectiveAt || c.endedAt } : null,
+    endedAt: c.endedAt, lastDay: lastDayOf(c.endedAt), endReason: c.endReason || null, endedBy: c.endedBy || null,
+    termination: t ? { mode: t.mode, by: t.by, reasonLabel: engagement.REASON_LABELS[t.reason] || "", effectiveAt: t.effectiveAt || c.endedAt, lastDay: lastDayOf(t.effectiveAt || c.endedAt) } : null,
     replacementAllowed: engagement.replacementAllowed(invoice, c, now),
   };
 }
@@ -527,9 +530,10 @@ function lockedContract(c, invoice, now) {
 function serializeContract(doc, invoice, now = new Date()) {
   const c = typeof doc?.toObject === "function" ? doc.toObject() : { ...doc };
   if (engagement.stateOf(c, now) === "ended") return lockedContract(c, invoice, now);
-  const t = c.termination ? { ...c.termination, reasonLabel: engagement.REASON_LABELS[c.termination.reason] || "" } : null;
+  const t = c.termination ? { ...c.termination, reasonLabel: engagement.REASON_LABELS[c.termination.reason] || "", lastDay: lastDayOf(c.termination.effectiveAt) } : null;
   return {
     ...c,
+    lastDay: lastDayOf(c.endedAt), // dernier jour travaillé (AAAA-MM-JJ) : c'est lui qu'on affiche
     state: engagement.stateOf(c, now),
     noticeDays: engagement.noticeDaysOf(c),
     termination: t,
@@ -702,7 +706,7 @@ router.post("/:offerId/contract/end", auth, async (req, res) => {
     const other = role === "family" ? invoice.provider : invoice.family;
     const who = ROLE_NAME[role];
     const label = engagement.REASON_LABELS[r.termination.reason].toLowerCase();
-    const day = chat.formatDay(r.termination.effectiveAt);
+    const day = lastDayLabel(r.termination.effectiveAt);
     if (r.termination.mode === "mutual") {
       await chat.notify(other, "Proposition de fin de mission", `${who} propose de terminer la mission le ${day}. Répondez dans « Mission ».`, invoice.offerId);
       await tellChat(io, invoice, `${who} propose de terminer la mission d'un commun accord le ${day} (motif : ${label}). L'autre partie peut accepter ou refuser dans « Mission ».`, { kind: "end_proposed" });
@@ -745,7 +749,7 @@ router.post("/:offerId/contract/end/respond", auth, async (req, res) => {
 
     const io = req.app.get("io");
     const proposer = r.termination.by === "family" ? invoice.family : invoice.provider;
-    const day = chat.formatDay(r.termination.effectiveAt);
+    const day = lastDayLabel(r.termination.effectiveAt);
     if (accept) {
       if (new Date(r.endedAt) <= now) payment.emitLocked(io, invoice);
       await chat.notify(proposer, "Fin de mission acceptée", `La mission se termine d'un commun accord le ${day}.`, invoice.offerId);

@@ -260,7 +260,7 @@ async function conclude(offer, app, acceptedBy, io) {
   }
 
   const sid = session?._id || app.sessionId;
-  const price = offer.agreedPrice ? ` à ${formatPrice(offer.agreedPrice)}` : "";
+  const price = offer.agreedPrice ? ` à ${chat.priceLabel(offer.agreedPrice, unit)}` : "";
   if (acceptedBy === "family") {
     await notify(providerId, "Candidature acceptée 🎉", `La famille a accepté votre candidature${price}. La suite se passe dans le chat ISD.`, "booking_accepted", offer._id, sid);
   } else {
@@ -741,7 +741,7 @@ router.post("/:offerId/applications/:providerId/counter", auth, restricted, asyn
     const target = actor === "family" ? app.provider : offer.family;
     await notify(
       target, first ? "Proposition de salaire" : "Contre-proposition",
-      actor === "family" ? `La famille vous propose ${formatPrice(a.value)}.` : `Le prestataire vous propose ${formatPrice(a.value)}.`,
+      actor === "family" ? `La famille vous propose ${chat.priceLabel(a.value, unit)}.` : `Le prestataire vous propose ${chat.priceLabel(a.value, unit)}.`,
       "offer_counter", offer._id, session._id
     );
     return res.json({ message: "Proposition envoyée", application: serialized, card: chat.publicMessage(card) });

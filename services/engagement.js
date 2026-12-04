@@ -118,7 +118,9 @@ function planEnd(c, role, body = {}, now = new Date()) {
     const today = startOfDay(now);
     if (day < today) return { error: "La date de fin ne peut pas être passée.", status: 400, field: "date" };
     if (day - today > MAX_MUTUAL_DELAY_DAYS * DAY) return { error: `La date de fin doit être dans les ${MAX_MUTUAL_DELAY_DAYS} prochains jours.`, status: 400, field: "date" };
-    return { termination: { ...base, status: "proposed", effectiveAt: day } };
+    // La date choisie est le dernier jour de la mission (« Dernier jour de la mission » dans l'app) :
+    // la mission prend fin à minuit, à la fin de ce jour.
+    return { termination: { ...base, status: "proposed", effectiveAt: new Date(day.getTime() + DAY) } };
   }
   if (mode === "serious") {
     return { termination: { ...base, status: "immediate", effectiveAt: now }, endNow: true, report: true };

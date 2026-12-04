@@ -10,6 +10,7 @@ const AdminLog = require("../models/AdminLog");
 const Notification = require("../models/Notification");
 const { ChatSession, ChatMessage } = require("../models/Chat");
 const E = require("../services/engagement");
+const chat = require("../services/chat");
 const { tokenFor, buildApp } = require("./helpers");
 
 const app = buildApp();
@@ -200,6 +201,21 @@ describe("Routes de fin de mission", () => {
     assert.equal(res.body.contract.state, "ending");
     assert.equal(c.endReason, "mutual");
     assert.equal(c.endedBy, "family");
+  });
+
+  test("commun accord : la date choisie est le DERNIER jour travaillé (fin à minuit le lendemain)", async () => {
+    const day = new Date(Date.now() + 10 * DAY).toISOString().slice(0, 10);
+    const plan = E.planEnd(active(), "family", { mode: "mutual", reason: "moving", date: day }, new Date());
+    assert.equal(plan.termination.effectiveAt.getTime(), new Date(`${day}T00:00:00Z`).getTime() + DAY, "fin à minuit, le lendemain du jour choisi");
+    const c = active({ termination: plan.termination });
+    const { msgs, notifs } = mission(c);
+    const res = await as("post", `/api/payments/${OFFER_ID}/contract/end/respond`, NANNY, { accept: true });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.contract.lastDay, day, "dernier jour affiché = jour choisi");
+    assert.equal(res.body.contract.termination.lastDay, day);
+    const label = chat.formatDay(`${day}T00:00:00Z`);
+    assert.ok(msgs.mock.calls.some((m) => String(m.arguments[0].message || m.arguments[0].text || "").includes(`dernier jour le ${label}`)), "message du chat");
+    assert.ok(notifs.mock.calls.some((n) => n.arguments[0].message.includes(`le ${label}`)), "notification");
   });
 
   test("le prestataire parti pendant la garantie : remplacement possible après sa fin", async () => {

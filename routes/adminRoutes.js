@@ -169,12 +169,10 @@ router.post("/payments/:invoiceId/reject", async (req, res) => {
 });
 
 // ================================
-// TARIFS (pourcentages exprimés en %)
+// TARIFS (forfait en FCFA, réduction exprimée en %)
 // ================================
 const pricingView = (p) => ({
-  ratePercent: Math.round(p.rate * 10000) / 100,
-  minFee: p.minFee,
-  shortFlat: p.shortFlat,
+  flatFee: p.flatFee,
   launchDiscountPercent: Math.round(p.launchDiscount * 10000) / 100,
   launchUntil: p.launchUntil,
   guaranteeDays: p.guaranteeDays,

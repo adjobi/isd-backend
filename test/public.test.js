@@ -73,7 +73,8 @@ describe("Vitrine publique", () => {
     const res = await request(app).get("/api/public/summary");
     assert.deepEqual(res.body.totals, { nanny: 3, tutor: 3 });
     assert.deepEqual(res.body.communes.Cocody, { nanny: 3, tutor: 2 });
-    assert.equal(res.body.pricing.ratePercent, 20);
+    assert.equal(res.body.pricing.flatFee, 10000);
+    assert.equal(res.body.pricing.ratePercent, undefined);
     assert.equal(res.body.pricing.guaranteeDays, 30);
   });
 

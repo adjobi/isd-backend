@@ -51,6 +51,13 @@ function instant(date, time = "00:00") {
   return new Date(guess - offsetMin(guess) * MIN_MS);
 }
 const dateOf = (d) => (d ? local(d).date : null);
+// Dernier jour travaillé d'une mission qui prend fin à l'instant « at » : la veille si la fin tombe
+// à minuit (fin de préavis, fin convenue), le jour même sinon (fin immédiate en cours de journée).
+const lastDayOf = (at) => {
+  if (!at) return null;
+  const d = dateOf(at);
+  return instant(d).getTime() === new Date(at).getTime() ? addDays(d, -1) : d;
+};
 
 function* eachDay(from, to) {
   for (let d = from; d <= to; d = addDays(d, 1)) yield d;
@@ -66,6 +73,6 @@ const formatTime = (at) => local(at).time;
 const formatLong = (date) => new Date(utcOf(date)).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
 
 module.exports = {
-  TZ, DAY_MS, MIN_MS, local, today, isDate, isTime, toMin, fromMin, addDays, daysBetween, isoWeekday, instant, dateOf,
+  TZ, DAY_MS, MIN_MS, local, today, isDate, isTime, toMin, fromMin, addDays, daysBetween, isoWeekday, instant, dateOf, lastDayOf,
   eachDay, mondayOf, monthOf, lastDayOfMonth, utcOf, formatDay, formatTime, formatLong,
 };

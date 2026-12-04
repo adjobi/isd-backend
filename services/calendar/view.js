@@ -42,8 +42,12 @@ async function loadWindow(ctx, from, to) {
   const taskOccs = occ.computeTaskOccurrences({ tasks, statuses, from, to, works: occ.workDates(base.slots), now: ctx.now, endedAt: ctx.endedAt });
   const schedule = salary.scheduleOf(base.calendar, ctx.startDate);
   const sessionDates = base.slots.filter(occ.isWorking).map((s) => s.date);
+  const endDate = require("./time").lastDayOf(ctx.endedAt); // dernier jour travaillé
   const dates = salary.dueDatesBetween(schedule, from, to, sessionDates)
-    .filter((d) => (!ctx.startDate || d > ctx.startDate) && !(ctx.endedAt && d > require("./time").dateOf(ctx.endedAt)));
+    .filter((d) => (!ctx.startDate || d > ctx.startDate) && !(endDate && d > endDate));
+  // Solde de fin de mission : dû le dernier jour (même rappel que les autres échéances).
+  if (endDate && schedule.frequency !== "session" && endDate >= from && endDate <= to
+    && (!ctx.startDate || endDate >= ctx.startDate) && !dates.includes(endDate)) dates.push(endDate);
   const payments = dates.length ? await SalaryPayment.find({ contractId: ctx.contractId, dueDate: { $in: dates } }).select("dueDate status").lean() : [];
   // Statut de chaque échéance : due (à verser), declared, received (réglée : plus « à verser »), disputed.
   const salaryDue = dates.map((date) => {

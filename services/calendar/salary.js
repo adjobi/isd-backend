@@ -54,6 +54,26 @@ function periodFor(schedule, due, startDate = null) {
   return { periodFrom, periodTo: p.periodTo, fullFrom: p.periodFrom, partial: periodFrom !== p.periodFrom };
 }
 
+// Dernière échéance d'une mission terminée : le solde est dû le dernier jour travaillé (endDate,
+// time.lastDayOf).
+// isFinalDue : endDate est une échéance « de fin » (pas une échéance habituelle) ; fréquence
+// « par séance » : chaque séance est déjà réglée, pas de solde.
+const isFinalDue = (schedule, due, endDate) => !!endDate && due === endDate && schedule.frequency !== "session";
+
+// Période couverte par une échéance, fin de mission comprise :
+// - échéance habituelle : periodFor ;
+// - solde de fin : depuis le début de la période en cours (ou le début de la mission) jusqu'au
+//   dernier jour INCLUS ; fullFrom / fullTo = la période habituelle qui le contient (base du
+//   prorata). Si la fin tombe un jour d'échéance habituelle, cette échéance couvre aussi ce jour.
+function periodForDue(schedule, due, startDate = null, endDate = null) {
+  if (!isFinalDue(schedule, due, endDate)) return periodFor(schedule, due, startDate);
+  const regular = dueDatesBetween(schedule, due, due).length > 0;
+  const nextRegular = dueDatesBetween(schedule, t.addDays(due, 1), t.addDays(due, 62))[0];
+  const natural = regular ? periodOf(schedule, due) : periodOf(schedule, nextRegular);
+  const periodFrom = startDate && startDate > natural.periodFrom ? startDate : natural.periodFrom;
+  return { periodFrom, periodTo: due, fullFrom: natural.periodFrom, fullTo: natural.periodTo, partial: true, final: true };
+}
+
 // Statut d'une échéance selon les versements enregistrés : due, declared, received, disputed.
 function dueStatus(payments, dueDate) {
   const list = payments.filter((p) => p.dueDate === dueDate);
@@ -89,13 +109,14 @@ function effectiveTimes(c) {
 // Estimation indicative à partir du salaire convenu et des pointages de la période.
 // period (periodFor) : premier mois / première semaine partiels → salaire au prorata des jours.
 const PARTIAL_LABEL = "Estimation au prorata (première période partielle), à vérifier ensemble";
+const FINAL_LABEL = "Solde de fin de mission, au prorata des jours, à vérifier ensemble";
 function estimate({ unit, agreedPrice, frequency, checkIns = [], period = null }) {
   const base = baseEstimate({ unit, agreedPrice, frequency, checkIns });
   if (!period?.partial) return { ...base, partial: false };
-  const out = { ...base, partial: true, label: PARTIAL_LABEL };
+  const out = { ...base, partial: true, label: period.final ? FINAL_LABEL : PARTIAL_LABEL };
   if (unit === "month" && base.amount !== null) {
     const days = t.daysBetween(period.periodFrom, period.periodTo) + 1;
-    const full = t.daysBetween(period.fullFrom, period.periodTo) + 1;
+    const full = t.daysBetween(period.fullFrom, period.fullTo || period.periodTo) + 1;
     out.amount = Math.round((base.amount * days) / full);
     out.quantity = Math.round((days / full) * 100) / 100;
   }
@@ -128,4 +149,4 @@ function baseEstimate({ unit, agreedPrice, frequency, checkIns = [] }) {
   return { amount, basis, quantity, label: ESTIMATE_LABEL };
 }
 
-module.exports = { CORRECTION_BOUND_MS, effectiveTimes, periodFor, dueStatus, PARTIAL_LABEL, ESTIMATE_LABEL, NOTICE, defaultSchedule, scheduleOf, dueDatesBetween, periodOf, nextDue, estimate };
+module.exports = { CORRECTION_BOUND_MS, effectiveTimes, periodFor, periodForDue, isFinalDue, dueStatus, PARTIAL_LABEL, FINAL_LABEL, ESTIMATE_LABEL, NOTICE, defaultSchedule, scheduleOf, dueDatesBetween, periodOf, nextDue, estimate };

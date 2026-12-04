@@ -23,8 +23,12 @@ L'application mobile est dans ~/isd-mobile (React Native / Expo).
 - Candidature acceptée par une famille => refus automatique des autres candidatures de l'offre
 - Candidature validée => ouverture d'un chat à 3 (famille, prestataire, système ISD)
   avec filtrage des coordonnées (téléphone, email, Facebook, Messenger)
-- Facture = un mois de salaire du prestataire, payée à ISD par mobile money ;
-  les coordonnées ne sont échangées qu'après paiement
+- Facture = forfait de mise en relation ISD, le même pour toute mise en relation
+  (nounou ou répétiteur, mission longue ou courte) : 10 000 FCFA, réglable par l'équipe,
+  réduction de lancement possible (services/pricing.js) ; il ne dépend pas du salaire.
+  Payée à ISD par mobile money ; les coordonnées ne sont échangées qu'après paiement
+- Fin de mission : la date affichée est le dernier jour travaillé ; le solde du salaire
+  est dû ce jour-là, au prorata (services/calendar/salary.js, periodForDue)
 - Compte système ISD : assistante commerciale virtuelle (module IA)
 
 ## Feuille de route

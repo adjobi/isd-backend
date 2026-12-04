@@ -225,9 +225,7 @@ router.get("/summary", async (req, res) => {
         totals,
         communes,
         pricing: {
-          ratePercent: Math.round((pricing.rate || 0) * 100),
-          minFee: pricing.minFee,
-          shortFlat: pricing.shortFlat,
+          flatFee: pricing.flatFee,
           guaranteeDays: pricing.guaranteeDays,
           launch: launchActive(pricing) ? { discountPercent: Math.round(pricing.launchDiscount * 100), until: pricing.launchUntil } : null,
         },

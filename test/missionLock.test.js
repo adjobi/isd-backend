@@ -85,7 +85,7 @@ describe("Mission terminée : coordonnées et engagements verrouillés", () => {
         assert.equal(k.locked, true);
         for (const key of TERMS_KEYS) assert.equal(k[key], undefined, key);
         assert.ok(k.endedAt && k.endReason);
-        if (k.termination) assert.deepEqual(Object.keys(k.termination).sort(), ["by", "effectiveAt", "mode", "reasonLabel"]);
+        if (k.termination) assert.deepEqual(Object.keys(k.termination).sort(), ["by", "effectiveAt", "lastDay", "mode", "reasonLabel"]);
         const raw = JSON.stringify(r.body);
         for (const secret of ["Riviera", "60000", "Koné", "Yao", "Absences", "07 01 02", "awa@exemple.ci"]) assert.ok(!raw.includes(secret), secret);
         assert.ok("canReview" in r.body && "role" in r.body);

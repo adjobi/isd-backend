@@ -37,6 +37,8 @@ const sanctions = require("../services/sanctions");
 const blocklist = require("../services/blocklist");
 const trust = require("../services/trustContacts");
 const TrustCheck = require("../models/TrustCheck");
+const { pageOf, paged, cut, PAGE_SIZE } = require("../utils/paging");
+const PHOTO_PAGE = 20; // photos en base64 : pages plus courtes
 
 const STATUSES = ["submitted", "pending", "paid", "rejected", "waived", "unpaid"];
 // « Impayées » : facture émise pas encore réglée, ou déclaration refusée à refaire.
@@ -48,6 +50,11 @@ const REMIND_GAP_MS = 24 * 3600 * 1000;
 const DAY_MS = 24 * 3600 * 1000;
 
 router.use(auth, adminOnly);
+const { requireRight } = adminOnly;
+const { ROLE_LABELS, CAN } = require("../services/teamRoles");
+
+// Rôle du membre connecté et droits qui en découlent (boutons affichés dans l'app).
+router.get("/me", (req, res) => res.json({ role: req.adminRole, roleLabel: ROLE_LABELS[req.adminRole], can: CAN[req.adminRole] }));
 
 // Paiements Mobile Money reçus : reçus ISD, registre, rapprochement (routes/adminPaymentRoutes.js).
 router.use("/payments", require("./adminPaymentRoutes"));
@@ -147,7 +154,8 @@ router.get("/payments", async (req, res) => {
     const status = STATUSES.includes(req.query.status) ? req.query.status : "submitted";
     // À vérifier et impayées : les plus anciennes d'abord (à traiter en premier).
     const sort = status === "submitted" ? { updatedAt: 1 } : status === "unpaid" ? { createdAt: 1 } : { updatedAt: -1 };
-    const invoices = await Invoice.find(statusFilter(status)).sort(sort).limit(100).lean();
+    const page = pageOf(req);
+    const { items: invoices, hasMore } = cut(await paged(Invoice.find(statusFilter(status)).sort(sort), page).lean());
     const counts = Object.fromEntries(await Promise.all(["submitted", "pending", "unpaid"].map(async (s) => [s, await Invoice.countDocuments(statusFilter(s))])));
     const now = Date.now();
     const list = await Promise.all(invoices.map(async (inv) => {
@@ -163,7 +171,7 @@ router.get("/payments", async (req, res) => {
         canRemind: UNPAID.includes(inv.status) && (!reminders.lastAt || now - new Date(reminders.lastAt).getTime() >= REMIND_GAP_MS),
       };
     }));
-    return res.json({ status, counts, invoices: list });
+    return res.json({ status, counts, invoices: list, page, hasMore, pageSize: PAGE_SIZE });
   } catch (err) {
     return serverError(res, err);
   }
@@ -171,7 +179,7 @@ router.get("/payments", async (req, res) => {
 
 // Relance d'une facture impayée : notification à la famille et message ISD dans le chat de la
 // mise en relation (avec « Voir la facture »). Une relance au plus toutes les 24 h.
-router.post("/payments/:invoiceId/remind", async (req, res) => {
+router.post("/payments/:invoiceId/remind", requireRight("payments"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.invoiceId)) return res.status(404).json({ message: "Facture introuvable" });
     const now = new Date();
@@ -215,7 +223,7 @@ router.post("/payments/:invoiceId/remind", async (req, res) => {
   }
 });
 
-router.post("/payments/:invoiceId/confirm", async (req, res) => {
+router.post("/payments/:invoiceId/confirm", requireRight("payments"), async (req, res) => {
   try {
     const invoice = await Invoice.findById(req.params.invoiceId);
     if (!invoice) return res.status(404).json({ message: "Facture introuvable" });
@@ -236,7 +244,7 @@ router.post("/payments/:invoiceId/confirm", async (req, res) => {
   }
 });
 
-router.post("/payments/:invoiceId/reject", async (req, res) => {
+router.post("/payments/:invoiceId/reject", requireRight("payments"), async (req, res) => {
   try {
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
     if (reason.length < 5 || reason.length > 200) return res.status(400).json({ message: "Indiquez le motif (5 à 200 caractères)", errors: { reason: "5 à 200 caractères" } });
@@ -282,7 +290,7 @@ router.get("/settings/pricing", async (req, res) => {
   }
 });
 
-router.put("/settings/pricing", async (req, res) => {
+router.put("/settings/pricing", requireRight("pricing"), async (req, res) => {
   try {
     const { value, errors } = validatePricing(req.body);
     if (errors) return res.status(400).json({ message: "Vérifiez les valeurs saisies", errors });
@@ -307,17 +315,18 @@ const SYSTEM_REPORT_LABELS = {
 router.get("/reports", async (req, res) => {
   try {
     const status = req.query.status === "handled" ? "handled" : "open";
-    const reports = await Report.find({ status }).sort({ createdAt: status === "open" ? 1 : -1 }).limit(100)
+    const page = pageOf(req);
+    const { items: reports, hasMore } = cut(await paged(Report.find({ status }).sort({ createdAt: status === "open" ? 1 : -1 }), page)
       .populate("by", "firstName lastName phone role").populate("against", "firstName lastName phone role")
-      .populate("offerId", "description city serviceType").populate("handledBy", "firstName lastName").lean();
+      .populate("offerId", "description city serviceType").populate("handledBy", "firstName lastName").lean());
     const open = await Report.countDocuments({ status: "open" });
-    return res.json({ status, open, reports: reports.map((r) => ({ ...r, kind: r.kind || "mission", reasonLabel: REASON_LABELS[r.reason] || SYSTEM_REPORT_LABELS[r.reason] || r.reason })) });
+    return res.json({ status, open, page, hasMore, reports: reports.map((r) => ({ ...r, kind: r.kind || "mission", reasonLabel: REASON_LABELS[r.reason] || SYSTEM_REPORT_LABELS[r.reason] || r.reason })) });
   } catch (err) {
     return serverError(res, err);
   }
 });
 
-router.post("/reports/:reportId/handle", async (req, res) => {
+router.post("/reports/:reportId/handle", requireRight("moderation"), async (req, res) => {
   try {
     const note = typeof req.body?.note === "string" ? req.body.note.trim().replace(/\s+/g, " ") : "";
     if (note.length < 10 || note.length > 500) return res.status(400).json({ message: "Résumez la suite donnée en 10 à 500 caractères", errors: { note: "10 à 500 caractères" } });
@@ -350,17 +359,18 @@ const serializeSupport = (r) => ({ ...r, topicLabel: TOPIC_LABELS[r.topic] });
 router.get("/support", async (req, res) => {
   try {
     const status = req.query.status === "answered" ? "answered" : "open";
-    const list = await SupportRequest.find({ status }).sort({ createdAt: status === "open" ? 1 : -1 }).limit(100)
-      .populate(...SUPPORT_USER).populate(...SUPPORT_REPLIER).lean();
+    const page = pageOf(req);
+    const { items: list, hasMore } = cut(await paged(SupportRequest.find({ status }).sort({ createdAt: status === "open" ? 1 : -1 }), page)
+      .populate(...SUPPORT_USER).populate(...SUPPORT_REPLIER).lean());
     // Compteur des demandes en attente, quel que soit l'onglet affiché.
     const open = await SupportRequest.countDocuments({ status: "open" });
-    return res.json({ status, open, requests: list.map(serializeSupport) });
+    return res.json({ status, open, page, hasMore, requests: list.map(serializeSupport) });
   } catch (err) {
     return serverError(res, err);
   }
 });
 
-router.post("/support/:supportId/reply", async (req, res) => {
+router.post("/support/:supportId/reply", requireRight("moderation"), async (req, res) => {
   try {
     const text = cleanText(req.body?.text);
     if (text.length < 2 || text.length > 1000) return res.status(400).json({ message: "Réponse de 2 à 1000 caractères", errors: { text: "2 à 1000 caractères" } });
@@ -405,11 +415,12 @@ router.post("/support/:supportId/reply", async (req, res) => {
 router.get("/reviews", async (req, res) => {
   try {
     const status = req.query.status === "hidden" ? "hidden" : "published";
-    const list = await MissionReview.find({ status }).sort({ createdAt: -1 }).limit(100)
+    const page = pageOf(req);
+    const { items: list, hasMore } = cut(await paged(MissionReview.find({ status }).sort({ createdAt: -1 }), page)
       .populate("family", "firstName lastName").populate("provider", "firstName lastName role")
-      .populate("moderation.by", "firstName lastName").lean();
+      .populate("moderation.by", "firstName lastName").lean());
     const hidden = await MissionReview.countDocuments({ status: "hidden" });
-    return res.json({ status, hidden, reviews: list });
+    return res.json({ status, hidden, page, hasMore, reviews: list });
   } catch (err) {
     return serverError(res, err);
   }
@@ -432,8 +443,8 @@ async function moderateReview(req, res, toStatus) {
   await audit(req, toStatus === "hidden" ? "review_hidden" : "review_shown", { reviewId: String(review._id), rating: review.rating, note });
   return res.json({ review });
 }
-router.post("/reviews/:reviewId/hide", (req, res) => moderateReview(req, res, "hidden").catch((err) => serverError(res, err)));
-router.post("/reviews/:reviewId/show", (req, res) => moderateReview(req, res, "published").catch((err) => serverError(res, err)));
+router.post("/reviews/:reviewId/hide", requireRight("moderation"), (req, res) => moderateReview(req, res, "hidden").catch((err) => serverError(res, err)));
+router.post("/reviews/:reviewId/show", requireRight("moderation"), (req, res) => moderateReview(req, res, "published").catch((err) => serverError(res, err)));
 
 // ================================
 // VÉRIFICATION D'IDENTITÉ DES PRESTATAIRES
@@ -446,9 +457,10 @@ const OWN_CHECK = "C'est votre propre demande : un autre membre de l'équipe doi
 router.get("/identity", async (req, res) => {
   try {
     const status = ID_STATUSES.includes(req.query.status) ? req.query.status : "pending";
-    const list = await IdentityCheck.find({ status }).sort({ submittedAt: status === "pending" ? 1 : -1 }).limit(100)
+    const page = pageOf(req);
+    const { items: list, hasMore } = cut(await paged(IdentityCheck.find({ status }).sort({ submittedAt: status === "pending" ? 1 : -1 }), page)
       .select("user docType status submittedAt decidedAt decidedBy rejectReason hasImages")
-      .populate("user", "firstName lastName role commune city").populate("decidedBy", "firstName lastName").lean();
+      .populate("user", "firstName lastName role commune city").populate("decidedBy", "firstName lastName").lean());
     // Présence d'une photo de profil, sans charger les photos elles-mêmes.
     const userIds = list.map((c) => c.user?._id).filter(Boolean);
     const withPhoto = userIds.length
@@ -486,13 +498,13 @@ router.get("/identity", async (req, res) => {
       rejectReason: c.rejectReason || "",
       hasImages: !!c.hasImages,
     }));
-    return res.json({ status, checks, pending });
+    return res.json({ status, checks, pending, page, hasMore });
   } catch (err) {
     return serverError(res, err);
   }
 });
 
-router.get("/identity/:checkId/images", async (req, res) => {
+router.get("/identity/:checkId/images", requireRight("identityImages"), async (req, res) => {
   try {
     res.set({ "Cache-Control": "no-store", Pragma: "no-cache" });
     const check = await IdentityCheck.findById(req.params.checkId).select("+document +selfie user status docType").lean();
@@ -573,9 +585,9 @@ async function decideIdentity(req, res, status, reason = "") {
   });
 }
 
-router.post("/identity/:checkId/approve", (req, res) => decideIdentity(req, res, "approved").catch((err) => serverError(res, err)));
+router.post("/identity/:checkId/approve", requireRight("moderation"), (req, res) => decideIdentity(req, res, "approved").catch((err) => serverError(res, err)));
 
-router.post("/identity/:checkId/reject", (req, res) => {
+router.post("/identity/:checkId/reject", requireRight("moderation"), (req, res) => {
   const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().replace(/\s+/g, " ") : "";
   if (reason.length < 5 || reason.length > 200) return res.status(400).json({ message: "Indiquez le motif (5 à 200 caractères)", errors: { reason: "5 à 200 caractères" } });
   if (hasForeignContact(reason)) return res.status(400).json({ message: CONTACT_REFUSED, errors: { reason: "Retirez les coordonnées" } });
@@ -628,9 +640,10 @@ router.get("/sanctions", async (req, res) => {
   try {
     const status = Object.keys(SANCTION_FILTERS).includes(req.query.status) ? req.query.status : "active";
     const now = new Date();
-    const users = await User.find(SANCTION_FILTERS[status](now)).select(SANCTION_FIELDS).sort({ updatedAt: -1 }).limit(100).lean();
+    const page = pageOf(req);
+    const { items: users, hasMore } = cut(await paged(User.find(SANCTION_FILTERS[status](now)).select(SANCTION_FIELDS).sort({ updatedAt: -1 }), page).lean());
     const counts = Object.fromEntries(await Promise.all(["ban_pending", "restricted", "banned"].map(async (k) => [k, await User.countDocuments(SANCTION_FILTERS[k](now))])));
-    return res.json({ status, counts, users: users.map((u) => serializeSanctioned(u, now)) });
+    return res.json({ status, counts, page, hasMore, users: users.map((u) => serializeSanctioned(u, now)) });
   } catch (err) {
     return serverError(res, err);
   }
@@ -709,17 +722,18 @@ async function sanctionAction(req, res, action) {
   return res.json({ message: MESSAGES[action], user: serializeSanctioned(user.toObject(), now) });
 }
 
-router.post("/sanctions/:userId/ban", (req, res) => sanctionAction(req, res, "ban").catch((err) => serverError(res, err)));
-router.post("/sanctions/:userId/lift", (req, res) => sanctionAction(req, res, "lift").catch((err) => serverError(res, err)));
-router.post("/sanctions/:userId/unban", (req, res) => sanctionAction(req, res, "unban").catch((err) => serverError(res, err)));
+router.post("/sanctions/:userId/ban", requireRight("moderation"), (req, res) => sanctionAction(req, res, "ban").catch((err) => serverError(res, err)));
+router.post("/sanctions/:userId/lift", requireRight("moderation"), (req, res) => sanctionAction(req, res, "lift").catch((err) => serverError(res, err)));
+router.post("/sanctions/:userId/unban", requireRight("moderation"), (req, res) => sanctionAction(req, res, "unban").catch((err) => serverError(res, err)));
 
 // ================================
 // PHOTOS DE PROFIL À VÉRIFIER (lecture automatique impossible) : cachées aux autres en attendant
 // ================================
 router.get("/photos", async (req, res) => {
   try {
-    const users = await User.find({ photoStatus: "pending_review" }).select("firstName lastName role photo photoUpdatedAt").sort({ photoUpdatedAt: 1 }).limit(50).lean();
-    return res.json({ users });
+    const page = pageOf(req);
+    const { items: users, hasMore } = cut(await paged(User.find({ photoStatus: "pending_review" }).select("firstName lastName role photo photoUpdatedAt").sort({ photoUpdatedAt: 1 }), page, PHOTO_PAGE).lean(), PHOTO_PAGE);
+    return res.json({ users, page, hasMore });
   } catch (err) {
     return serverError(res, err);
   }
@@ -755,16 +769,17 @@ async function decidePhoto(req, res, approve) {
   return res.json({ message: approve ? "Photo validée" : "Photo refusée", user: { _id: user._id, photoStatus: user.photoStatus } });
 }
 
-router.post("/photos/:userId/approve", (req, res) => decidePhoto(req, res, true).catch((err) => serverError(res, err)));
-router.post("/photos/:userId/reject", (req, res) => decidePhoto(req, res, false).catch((err) => serverError(res, err)));
+router.post("/photos/:userId/approve", requireRight("moderation"), (req, res) => decidePhoto(req, res, true).catch((err) => serverError(res, err)));
+router.post("/photos/:userId/reject", requireRight("moderation"), (req, res) => decidePhoto(req, res, false).catch((err) => serverError(res, err)));
 
 // ================================
-// JOURNAL DES ACTIONS (100 dernières)
+// JOURNAL DES ACTIONS (les plus récentes d'abord, par pages)
 // ================================
 router.get("/logs", async (req, res) => {
   try {
-    const logs = await AdminLog.find().sort({ createdAt: -1 }).limit(100).populate("admin", "firstName lastName email").lean();
-    return res.json({ logs });
+    const page = pageOf(req);
+    const { items: logs, hasMore } = cut(await paged(AdminLog.find().sort({ createdAt: -1 }), page).populate("admin", "firstName lastName email").lean());
+    return res.json({ logs, page, hasMore });
   } catch (err) {
     return serverError(res, err);
   }

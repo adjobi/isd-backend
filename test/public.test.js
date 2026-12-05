@@ -9,7 +9,7 @@ const { buildApp } = require("./helpers");
 
 const app = buildApp();
 const q = (doc) => {
-  const o = { select: () => o, sort: () => o, limit: () => o, lean: async () => doc };
+  const o = { select: () => o, sort: () => o, skip: () => o, limit: () => o, lean: async () => doc };
   return o;
 };
 const PROVIDER = {

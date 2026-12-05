@@ -15,6 +15,10 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const router = express.Router();
+// Monté derrière auth + adminOnly (routes/adminRoutes.js) : toute écriture demande le droit « paiements ».
+const { requireRight } = require("../middleware/admin");
+const paymentsRight = requireRight("payments");
+router.use((req, res, next) => (req.method === "GET" ? next() : paymentsRight(req, res, next)));
 const Invoice = require("../models/Invoice");
 const User = require("../models/User");
 const AdminLog = require("../models/AdminLog");

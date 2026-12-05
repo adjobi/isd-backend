@@ -29,7 +29,7 @@ const as = (method, url, token, body) => {
   return body ? r.send(body) : r;
 };
 const q = (doc) => {
-  const o = { select: () => o, sort: () => o, limit: () => o, populate: () => o, lean: async () => doc };
+  const o = { select: () => o, sort: () => o, skip: () => o, limit: () => o, populate: () => o, lean: async () => doc };
   o.then = (res, rej) => Promise.resolve(doc).then(res, rej);
   return o;
 };

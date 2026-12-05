@@ -18,6 +18,7 @@ const AdminLog = require("../models/AdminLog");
 const UserActivity = require("../models/UserActivity");
 const { lastDayOf } = require("../services/calendar/time");
 const { REASON_LABELS, stateOf } = require("../services/engagement");
+const { ROLE_LABELS, roleOf } = require("../services/teamRoles");
 
 const SEARCH_MIN = 2;
 const SEARCH_MAX = 60;
@@ -26,7 +27,7 @@ const LIST_LIMIT = 50;
 
 const LIST_FIELDS = "firstName lastName role email phone city commune isAdmin teamOnly createdAt bannedAt banPending restrictedUntil";
 const PROFILE_FIELDS = [
-  "firstName lastName role email phone city commune createdAt isAdmin teamOnly twoFactorEnabled",
+  "firstName lastName role email phone city commune createdAt isAdmin adminRole teamOnly twoFactorEnabled",
   "isVerified verifiedAt photo photoStatus availability rating reviewCount serviceType subjects pricingType pricingAmount bio skills isProfileCompleted",
   "fraudAttempts sanctionLevel restrictedUntil banPending bannedAt trustContacts",
 ].join(" ");
@@ -140,6 +141,7 @@ router.get("/:userId", async (req, res) => {
         _id: u._id, firstName: u.firstName || "", lastName: u.lastName || "", role: u.role, email: u.email || "", phone: u.phone || "",
         city: u.city || "", commune: u.commune || "", createdAt: u.createdAt || null, lastActiveDay: lastActivity?.day || null,
         team: !!(u.isAdmin || u.teamOnly), twoFactorEnabled: !!u.twoFactorEnabled,
+        teamRole: u.isAdmin ? ROLE_LABELS[roleOf(u)] : null,
         hasPhoto: !!u.photo, photoStatus: u.photoStatus || "ok", isVerified: !!u.isVerified, verifiedAt: u.verifiedAt || null,
         ...(isProvider ? {
           availability: u.availability || null, rating: u.rating || 0, reviewCount: u.reviewCount || 0, subjects: u.subjects || [],

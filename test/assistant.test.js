@@ -25,7 +25,7 @@ const FAMILY = tokenFor(FAMILY_ID, "family");
 const HOUR = 3600 * 1000;
 
 const q = (doc) => {
-  const o = { select: () => o, sort: () => o, limit: () => o, lean: async () => doc };
+  const o = { select: () => o, sort: () => o, skip: () => o, limit: () => o, lean: async () => doc };
   o.then = (res, rej) => Promise.resolve(doc).then(res, rej);
   return o;
 };

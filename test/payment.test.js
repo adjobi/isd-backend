@@ -36,7 +36,7 @@ const ADMIN = tokenFor(ADMIN_ID, "family");
 const OUTSIDER = tokenFor(OUTSIDER_ID, "family");
 
 const q = (doc) => {
-  const o = { select: () => o, sort: () => o, limit: () => o, lean: async () => doc };
+  const o = { select: () => o, sort: () => o, skip: () => o, limit: () => o, lean: async () => doc };
   o.then = (res, rej) => Promise.resolve(doc).then(res, rej);
   return o;
 };

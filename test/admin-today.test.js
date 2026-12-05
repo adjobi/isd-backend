@@ -27,7 +27,7 @@ const ADMIN = tokenFor(ADMIN_ID, "family");
 const DAY = 86400000;
 
 const q = (doc) => {
-  const o = { select: () => o, sort: () => o, limit: () => o, populate: () => o, lean: async () => doc };
+  const o = { select: () => o, sort: () => o, skip: () => o, limit: () => o, populate: () => o, lean: async () => doc };
   o.then = (res, rej) => Promise.resolve(doc).then(res, rej);
   return o;
 };

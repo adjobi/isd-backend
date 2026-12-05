@@ -9,9 +9,9 @@ const User = require("../models/User");
 const SalaryPayment = require("../models/SalaryPayment");
 const { REASON_LABELS, stateOf, replacementAllowed } = require("../services/engagement");
 const { lastDayOf } = require("../services/calendar/time");
+const { pageOf, paged, cut, PAGE_SIZE } = require("../utils/paging");
 
 const DAY_MS = 24 * 3600 * 1000;
-const LIST_LIMIT = 50;
 const ENDED_DAYS = 60; // « Terminées » : les 60 derniers jours
 const DISPUTE_DAYS = 90; // contestations plus anciennes : hors de la file
 const PENDING_LATE_DAYS = 7; // engagements non confirmés depuis plus de 7 jours : à suivre
@@ -106,9 +106,11 @@ router.get("/", async (req, res) => {
     const now = new Date();
     const view = VIEWS.includes(req.query.view) ? req.query.view : "active";
     const { counts, disputes } = await countsAll(now);
+    const page = pageOf(req);
 
     if (view === "disputes") {
-      const list = disputes.slice(0, LIST_LIMIT);
+      const list = disputes.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+      const hasMore = disputes.length > page * PAGE_SIZE;
       const contracts = list.length ? await Contract.find({ _id: { $in: list.map((p) => p.contractId) } }).lean() : [];
       const party = await partiesOf(contracts);
       const byId = new Map(contracts.map((c) => [String(c._id), c]));
@@ -120,10 +122,10 @@ router.get("/", async (req, res) => {
           ageDays: p.disputedAt ? Math.floor((now - new Date(p.disputedAt)) / DAY_MS) : null,
         },
       }));
-      return res.json({ view, counts, items, limit: LIST_LIMIT, endedDays: ENDED_DAYS, pendingDays: PENDING_LATE_DAYS });
+      return res.json({ view, counts, items, page, hasMore, endedDays: ENDED_DAYS, pendingDays: PENDING_LATE_DAYS });
     }
 
-    const contracts = await Contract.find(FILTERS[view](now)).sort(SORTS[view]).limit(LIST_LIMIT).lean();
+    const { items: contracts, hasMore } = cut(await paged(Contract.find(FILTERS[view](now)).sort(SORTS[view]), page).lean());
     const party = await partiesOf(contracts);
     // Garantie de remplacement : utile pour les fins (en cours ou passées).
     let invoices = new Map();
@@ -132,7 +134,7 @@ router.get("/", async (req, res) => {
       invoices = new Map(list.map((i) => [String(i._id), i]));
     }
     const items = contracts.map((c) => missionItem(c, party, invoices.get(String(c.invoiceId)) || null, now));
-    return res.json({ view, counts, items, limit: LIST_LIMIT, endedDays: ENDED_DAYS, pendingDays: PENDING_LATE_DAYS });
+    return res.json({ view, counts, items, page, hasMore, endedDays: ENDED_DAYS, pendingDays: PENDING_LATE_DAYS });
   } catch (err) {
     return serverError(res, err);
   }

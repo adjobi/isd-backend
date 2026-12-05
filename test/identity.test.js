@@ -30,7 +30,7 @@ const HOUR = 3600 * 1000;
 // Imite une requête Mongoose (select/sort/limit/populate/lean, ou await direct).
 const q = (doc, calls = {}) => {
   const o = {};
-  ["select", "sort", "limit", "populate"].forEach((m) => { o[m] = (arg) => { (calls[m] ||= []).push(arg); return o; }; });
+  ["select", "sort", "skip", "limit", "populate"].forEach((m) => { o[m] = (arg) => { (calls[m] ||= []).push(arg); return o; }; });
   o.lean = async () => doc;
   o.then = (res, rej) => Promise.resolve(doc).then(res, rej);
   return o;

@@ -611,6 +611,7 @@ router.post("/statements/:id/import", statementActionLimiter, async (req, res) =
 });
 
 module.exports = router;
+module.exports.STATE_FILTERS = STATE_FILTERS;
 module.exports.receiptLimiter = receiptLimiter;
 module.exports.statementLimiter = statementLimiter;
 module.exports.statementActionLimiter = statementActionLimiter;

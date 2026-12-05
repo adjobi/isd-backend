@@ -61,6 +61,13 @@ const invoiceSchema = new mongoose.Schema(
 
     paidAt: { type: Date, default: null },
 
+    // Relances de l'équipe ISD pour une facture non réglée (champ facultatif : aucune migration).
+    reminders: {
+      count: { type: Number, default: 0 },
+      lastAt: { type: Date, default: null },
+      lastBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    },
+
     // Garantie de remplacement
     guaranteeUntil: { type: Date, default: null },
     guaranteeUsedAt: { type: Date, default: null },

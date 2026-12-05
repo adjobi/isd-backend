@@ -38,12 +38,47 @@ const blocklist = require("../services/blocklist");
 const trust = require("../services/trustContacts");
 const TrustCheck = require("../models/TrustCheck");
 
-const STATUSES = ["submitted", "pending", "paid", "rejected", "waived"];
+const STATUSES = ["submitted", "pending", "paid", "rejected", "waived", "unpaid"];
+// « Impayées » : facture émise pas encore réglée, ou déclaration refusée à refaire.
+const UNPAID = ["pending", "rejected"];
+const statusFilter = (s) => (s === "unpaid" ? { status: { $in: UNPAID } } : { status: s });
+// Une facture impayée depuis plus de LATE_DAYS jours est à relancer ; une relance au plus par REMIND_GAP_MS.
+const LATE_DAYS = 3;
+const REMIND_GAP_MS = 24 * 3600 * 1000;
+const DAY_MS = 24 * 3600 * 1000;
 
 router.use(auth, adminOnly);
 
 // Paiements Mobile Money reçus : reçus ISD, registre, rapprochement (routes/adminPaymentRoutes.js).
 router.use("/payments", require("./adminPaymentRoutes"));
+
+// ================================
+// AUJOURD'HUI : tout ce qui attend une action de l'équipe, en un seul appel
+// ================================
+router.get("/today", async (req, res) => {
+  try {
+    const now = new Date();
+    const lateBefore = new Date(now.getTime() - LATE_DAYS * DAY_MS);
+    const { STATE_FILTERS } = require("./adminPaymentRoutes");
+    const ReceivedPayment = require("../models/ReceivedPayment");
+    const count = (Model, filter) => Model.countDocuments(filter);
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid] = await Promise.all([
+      count(Invoice, { status: "submitted" }),
+      count(Invoice, { status: { $in: UNPAID } }),
+      count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
+      count(SupportRequest, { status: "open" }),
+      count(IdentityCheck, { status: "pending" }),
+      count(User, SANCTION_FILTERS.ban_pending(now)),
+      count(User, { photoStatus: "pending_review" }),
+      count(Report, { status: "open" }),
+      count(ReceivedPayment, STATE_FILTERS.low),
+      count(ReceivedPayment, STATE_FILTERS.overpaid),
+    ]);
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
 
 // Tableau de bord : audience, inscriptions, rétention, mises en relation, paiements, qualité.
 router.get("/stats", async (req, res) => {
@@ -104,17 +139,71 @@ const selfInvolved = (invoice, userId) => !!payment.invoiceRole(invoice, userId)
 router.get("/payments", async (req, res) => {
   try {
     const status = STATUSES.includes(req.query.status) ? req.query.status : "submitted";
-    const invoices = await Invoice.find({ status }).sort({ updatedAt: status === "submitted" ? 1 : -1 }).limit(100).lean();
-    const counts = Object.fromEntries(await Promise.all(["submitted", "pending"].map(async (s) => [s, await Invoice.countDocuments({ status: s })])));
+    // À vérifier et impayées : les plus anciennes d'abord (à traiter en premier).
+    const sort = status === "submitted" ? { updatedAt: 1 } : status === "unpaid" ? { createdAt: 1 } : { updatedAt: -1 };
+    const invoices = await Invoice.find(statusFilter(status)).sort(sort).limit(100).lean();
+    const counts = Object.fromEntries(await Promise.all(["submitted", "pending", "unpaid"].map(async (s) => [s, await Invoice.countDocuments(statusFilter(s))])));
+    const now = Date.now();
     const list = await Promise.all(invoices.map(async (inv) => {
       const [family, provider, offer] = await Promise.all([
         User.findById(inv.family).select("firstName lastName phone").lean(),
         User.findById(inv.provider).select("firstName lastName phone role").lean(),
         Offer.findById(inv.offerId).select("description serviceType city").lean(),
       ]);
-      return { ...inv, autoValidated: !!inv.autoValidated, overpaidBy: inv.overpaidBy || 0, family, provider, offer, selfInvolved: selfInvolved(inv, req.user.id) };
+      const reminders = { count: inv.reminders?.count || 0, lastAt: inv.reminders?.lastAt || null };
+      return {
+        ...inv, autoValidated: !!inv.autoValidated, overpaidBy: inv.overpaidBy || 0, family, provider, offer, selfInvolved: selfInvolved(inv, req.user.id),
+        reminders, ageDays: Math.floor((now - new Date(inv.createdAt).getTime()) / DAY_MS),
+        canRemind: UNPAID.includes(inv.status) && (!reminders.lastAt || now - new Date(reminders.lastAt).getTime() >= REMIND_GAP_MS),
+      };
     }));
     return res.json({ status, counts, invoices: list });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+// Relance d'une facture impayée : notification à la famille et message ISD dans le chat de la
+// mise en relation (avec « Voir la facture »). Une relance au plus toutes les 24 h.
+router.post("/payments/:invoiceId/remind", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.invoiceId)) return res.status(404).json({ message: "Facture introuvable" });
+    const now = new Date();
+    const invoice = await Invoice.findOneAndUpdate(
+      {
+        _id: req.params.invoiceId, status: { $in: UNPAID },
+        $or: [{ "reminders.lastAt": null }, { "reminders.lastAt": { $exists: false } }, { "reminders.lastAt": { $lte: new Date(now.getTime() - REMIND_GAP_MS) } }],
+      },
+      { $set: { "reminders.lastAt": now, "reminders.lastBy": req.user.id }, $inc: { "reminders.count": 1 } },
+      { new: true }
+    );
+    if (!invoice) {
+      const existing = await Invoice.findById(req.params.invoiceId).select("status").lean();
+      if (!existing) return res.status(404).json({ message: "Facture introuvable" });
+      if (!UNPAID.includes(existing.status)) return res.status(409).json({ message: "Cette facture n'est plus en attente de paiement." });
+      return res.status(429).json({ message: "Cette facture a déjà été relancée il y a moins de 24 h." });
+    }
+    const amount = payment.formatFCFA(invoice.amount);
+    const refused = invoice.status === "rejected";
+    const text = refused
+      ? `🧾 Rappel de l'équipe ISD : votre déclaration de paiement pour la facture ${invoice.reference} (${amount}) n'a pas pu être validée. Vous pouvez la refaire depuis la facture ; dès le paiement confirmé, les coordonnées et le récapitulatif des engagements sont disponibles.`
+      : `🧾 Rappel de l'équipe ISD : la facture ${invoice.reference} (${amount}) n'est pas encore réglée. Dès le paiement confirmé, les coordonnées et le récapitulatif des engagements sont disponibles pour les deux parties.`;
+    let sessionId = null;
+    try {
+      const session = await payment.agreementSession(invoice);
+      if (session) {
+        sessionId = session._id;
+        const msg = await chat.systemMessage(session, text, { type: "invoice", meta: { kind: "invoice_reminder", reference: invoice.reference } });
+        chat.emitMessage(req.app.get("io"), msg, session);
+      }
+    } catch (err) {
+      console.error("relance facture (chat)", err.message);
+    }
+    await chat.notify(invoice.family, "Facture ISD à régler",
+      refused ? "Votre déclaration de paiement n'a pas pu être validée : vous pouvez la refaire depuis la facture." : "Votre facture ISD n'est pas encore réglée. Réglez-la pour obtenir les coordonnées.",
+      invoice.offerId, sessionId);
+    await audit(req, "payment_reminded", { reference: invoice.reference, count: invoice.reminders.count }, invoice._id);
+    return res.json({ message: "Relance envoyée à la famille.", reminders: { count: invoice.reminders.count, lastAt: invoice.reminders.lastAt } });
   } catch (err) {
     return serverError(res, err);
   }

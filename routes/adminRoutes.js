@@ -53,6 +53,9 @@ router.use(auth, adminOnly);
 router.use("/payments", require("./adminPaymentRoutes"));
 // Recherche d'une personne et fiche complète (routes/adminUserRoutes.js).
 router.use("/users", require("./adminUserRoutes"));
+// Suivi des missions, lecture seule (routes/adminMissionRoutes.js).
+const missions = require("./adminMissionRoutes");
+router.use("/missions", missions);
 
 // ================================
 // AUJOURD'HUI : tout ce qui attend une action de l'équipe, en un seul appel
@@ -64,7 +67,7 @@ router.get("/today", async (req, res) => {
     const { STATE_FILTERS } = require("./adminPaymentRoutes");
     const ReceivedPayment = require("../models/ReceivedPayment");
     const count = (Model, filter) => Model.countDocuments(filter);
-    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid] = await Promise.all([
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission] = await Promise.all([
       count(Invoice, { status: "submitted" }),
       count(Invoice, { status: { $in: UNPAID } }),
       count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
@@ -75,8 +78,9 @@ router.get("/today", async (req, res) => {
       count(Report, { status: "open" }),
       count(ReceivedPayment, STATE_FILTERS.low),
       count(ReceivedPayment, STATE_FILTERS.overpaid),
+      missions.todayCounts(now),
     ]);
-    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid });
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission });
   } catch (err) {
     return serverError(res, err);
   }

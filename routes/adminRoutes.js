@@ -51,6 +51,8 @@ router.use(auth, adminOnly);
 
 // Paiements Mobile Money reçus : reçus ISD, registre, rapprochement (routes/adminPaymentRoutes.js).
 router.use("/payments", require("./adminPaymentRoutes"));
+// Recherche d'une personne et fiche complète (routes/adminUserRoutes.js).
+router.use("/users", require("./adminUserRoutes"));
 
 // ================================
 // AUJOURD'HUI : tout ce qui attend une action de l'équipe, en un seul appel

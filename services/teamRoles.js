@@ -7,12 +7,13 @@ const ROLE_LABELS = { admin: "Administrateur", finance: "Finances", moderation: 
 const ROLE_ALIASES = { administrateur: "admin", finances: "finance", moderation: "moderation", "modération": "moderation", lecture: "viewer", "lecture-seule": "viewer" };
 
 // Droits : payments (factures, relances, paiements reçus, relevés), moderation (identités, photos,
-// signalements, sanctions, avis, messages), identityImages (pièces d'identité), pricing (tarifs).
+// signalements, sanctions, avis, messages), identityImages (pièces d'identité), pricing (tarifs),
+// followUp (relance des familles et prestataires dont l'offre ou la discussion attend).
 const CAN = {
-  admin: { payments: true, moderation: true, identityImages: true, pricing: true },
-  finance: { payments: true, moderation: false, identityImages: false, pricing: false },
-  moderation: { payments: false, moderation: true, identityImages: true, pricing: false },
-  viewer: { payments: false, moderation: false, identityImages: false, pricing: false },
+  admin: { payments: true, moderation: true, identityImages: true, pricing: true, followUp: true },
+  finance: { payments: true, moderation: false, identityImages: false, pricing: false, followUp: false },
+  moderation: { payments: false, moderation: true, identityImages: true, pricing: false, followUp: true },
+  viewer: { payments: false, moderation: false, identityImages: false, pricing: false, followUp: false },
 };
 
 const roleOf = (user) => (ROLES.includes(user?.adminRole) ? user.adminRole : "admin");

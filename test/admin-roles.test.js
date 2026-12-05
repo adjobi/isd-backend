@@ -37,10 +37,11 @@ const ACTIONS = [
   ["post", `/api/admin/identity/${X}/approve`, {}, "moderation"],
   ["get", `/api/admin/identity/${X}/images`, null, "identityImages"],
   ["put", "/api/admin/settings/pricing", { baseFee: 10000 }, "pricing"],
+  ["post", `/api/admin/offers/${X}/remind`, { to: "family" }, "followUp"],
 ];
 const ALLOWED = {
-  admin: ["payments", "moderation", "identityImages", "pricing"], legacy: ["payments", "moderation", "identityImages", "pricing"],
-  finance: ["payments"], moderation: ["moderation", "identityImages"], viewer: [],
+  admin: ["payments", "moderation", "identityImages", "pricing", "followUp"], legacy: ["payments", "moderation", "identityImages", "pricing", "followUp"],
+  finance: ["payments"], moderation: ["moderation", "identityImages", "followUp"], viewer: [],
 };
 
 describe("Espace ISD : rôles de l'équipe", () => {
@@ -58,7 +59,7 @@ describe("Espace ISD : rôles de l'équipe", () => {
     team();
     const legacy = await call("get", "/api/admin/me", "legacy");
     assert.equal(legacy.status, 200);
-    assert.deepEqual(legacy.body, { role: "admin", roleLabel: "Administrateur", can: { payments: true, moderation: true, identityImages: true, pricing: true } });
+    assert.deepEqual(legacy.body, { role: "admin", roleLabel: "Administrateur", can: { payments: true, moderation: true, identityImages: true, pricing: true, followUp: true } });
     const viewer = await call("get", "/api/admin/me", "viewer");
     assert.equal(viewer.body.roleLabel, "Lecture seule");
     assert.ok(Object.values(viewer.body.can).every((v) => v === false));

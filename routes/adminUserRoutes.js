@@ -16,14 +16,18 @@ const MissionReview = require("../models/MissionReview");
 const IdentityCheck = require("../models/IdentityCheck");
 const AdminLog = require("../models/AdminLog");
 const UserActivity = require("../models/UserActivity");
+const TeamNote = require("../models/TeamNote");
+const { requireRight } = require("../middleware/admin");
+const { validateNote, noteItem } = require("../services/teamNotes");
 const { lastDayOf } = require("../services/calendar/time");
 const { REASON_LABELS, stateOf } = require("../services/engagement");
-const { ROLE_LABELS, roleOf } = require("../services/teamRoles");
+const { ROLE_LABELS, roleOf, can } = require("../services/teamRoles");
 
 const SEARCH_MIN = 2;
 const SEARCH_MAX = 60;
 const SEARCH_LIMIT = 20;
 const LIST_LIMIT = 50;
+const NOTES_LIMIT = 30;
 
 const LIST_FIELDS = "firstName lastName role email phone city commune isAdmin teamOnly createdAt bannedAt banPending restrictedUntil";
 const PROFILE_FIELDS = [
@@ -103,7 +107,7 @@ router.get("/:userId", async (req, res) => {
     const isProvider = providerRole(u.role);
     const mine = { $or: [{ family: u._id }, { provider: u._id }] };
 
-    const [lastActivity, identity, contracts, invoices, reportsAgainst, reportsBy, support, reviews, offers] = await Promise.all([
+    const [lastActivity, identity, contracts, invoices, reportsAgainst, reportsBy, support, reviews, offers, notes] = await Promise.all([
       // Dernier jour d'utilisation de l'app (suivi d'activité des statistiques : un jour, rien d'autre).
       UserActivity.findOne({ user: u._id }).sort({ day: -1 }).select("day").lean(),
       IdentityCheck.findOne({ user: u._id }).sort({ submittedAt: -1 }).select("status docType submittedAt decidedAt rejectReason").lean(),
@@ -116,6 +120,8 @@ router.get("/:userId", async (req, res) => {
       isProvider
         ? Offer.find({ "applications.provider": u._id }).sort({ createdAt: -1 }).limit(LIST_LIMIT).select("family description serviceType status createdAt applications").lean()
         : Offer.find({ family: u._id }).sort({ createdAt: -1 }).limit(LIST_LIMIT).select("description serviceType duration status createdAt applications acceptedProvider agreedPrice agreedUnit").lean(),
+      // Notes internes de l'équipe (jamais montrées à la personne).
+      TeamNote.find({ user: u._id }).sort({ createdAt: -1 }).limit(NOTES_LIMIT).populate("author", "firstName lastName").populate("doneBy", "firstName lastName").lean(),
     ]);
 
     // Noms des autres parties (une seule requête).
@@ -178,6 +184,9 @@ router.get("/:userId", async (req, res) => {
       ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)),
       support: support.map((s) => ({ _id: s._id, topic: s.topic, status: s.status, createdAt: s.createdAt, excerpt: String(s.message || "").slice(0, 160) })),
       reviews: reviews.map((r) => ({ _id: r._id, rating: r.rating, comment: r.comment || "", status: r.status, createdAt: r.createdAt, other: party(isProvider ? r.family : r.provider) })),
+      notes: (notes || []).map(noteItem),
+      // Droits du membre connecté sur cette fiche (boutons affichés).
+      me: { canNote: can(req.adminRole, "notes") },
       logs: logs.map((l) => ({ _id: l._id, action: l.action, createdAt: l.createdAt, admin: l.admin ? { firstName: l.admin.firstName, lastName: l.admin.lastName } : null, details: l.details || {} })),
     };
 
@@ -187,6 +196,31 @@ router.get("/:userId", async (req, res) => {
       console.error("journal admin", "user_viewed", err.message);
     }
     return res.json(body);
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+// ================================
+// NOTE INTERNE (avec rappel optionnel) : { text, remindOn? "AAAA-MM-JJ" }
+// ================================
+router.post("/:userId/notes", requireRight("notes"), async (req, res) => {
+  try {
+    const id = req.params.userId;
+    if (!mongoose.isValidObjectId(id)) return res.status(404).json({ message: "Compte introuvable" });
+    const v = validateNote(req.body);
+    if (v.errors) return res.status(400).json({ message: Object.values(v.errors)[0], errors: v.errors });
+    const exists = await User.exists({ _id: id });
+    if (!exists) return res.status(404).json({ message: "Compte introuvable" });
+    const note = await TeamNote.create({ user: id, author: req.user.id, text: v.text, remindOn: v.remindOn });
+    try {
+      // Le texte de la note ne va pas dans le journal.
+      await AdminLog.create({ admin: req.user.id, action: "note_added", details: { userId: String(id), noteId: String(note._id), remindOn: v.remindOn }, ip: req.ip || "" });
+    } catch (err) {
+      console.error("journal admin note_added", err.message);
+    }
+    const author = await User.findById(req.user.id).select("firstName lastName").lean();
+    return res.status(201).json({ message: "Note enregistrée.", note: noteItem({ ...(note.toObject ? note.toObject() : note), author: author ? { _id: req.user.id, ...author } : null }) });
   } catch (err) {
     return serverError(res, err);
   }

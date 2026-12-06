@@ -14,6 +14,7 @@ const ReceivedPayment = require("../models/ReceivedPayment");
 const { ChatSession, ChatMessage } = require("../models/Chat");
 const Contract = require("../models/Contract");
 const SalaryPayment = require("../models/SalaryPayment");
+const TeamNote = require("../models/TeamNote");
 const { tokenFor, buildApp } = require("./helpers");
 
 const app = buildApp();
@@ -61,10 +62,11 @@ describe("Espace ISD : aujourd'hui et factures impayées", () => {
     mock.method(Contract, "countDocuments", async () => 11);
     mock.method(Offer, "countDocuments", async () => 12);
     mock.method(ChatSession, "countDocuments", async () => 13);
+    mock.method(TeamNote, "countDocuments", async () => 14);
     mock.method(SalaryPayment, "find", (f) => q(f.status === "disputed" ? [{ contractId: "c1", dueDate: "2026-12-05", status: "disputed" }] : []));
     const res = await as("get", "/api/admin/today", ADMIN);
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.deepEqual(res.body, { payments: 2, unpaid: 3, unpaidLate: 1, lateDays: 3, support: 4, identity: 5, banPending: 6, photos: 7, reports: 8, receivedLow: 10, overpaid: 9, salaryDisputes: 1, missionsPending: 11, pendingDays: 7, offersUnanswered: 12, offersStalled: 13 });
+    assert.deepEqual(res.body, { payments: 2, unpaid: 3, unpaidLate: 1, lateDays: 3, support: 4, identity: 5, banPending: 6, photos: 7, reports: 8, receivedLow: 10, overpaid: 9, salaryDisputes: 1, missionsPending: 11, pendingDays: 7, offersUnanswered: 12, offersStalled: 13, remindersDue: 14 });
     const late = inv.mock.calls.find((c) => c.arguments[0].createdAt).arguments[0];
     assert.deepEqual(late.status, { $in: ["pending", "rejected"] });
     assert.ok(Date.now() - late.createdAt.$lt.getTime() >= 3 * DAY - 1000);

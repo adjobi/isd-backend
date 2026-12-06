@@ -12,6 +12,7 @@ const MissionReview = require("../models/MissionReview");
 const IdentityCheck = require("../models/IdentityCheck");
 const AdminLog = require("../models/AdminLog");
 const UserActivity = require("../models/UserActivity");
+const TeamNote = require("../models/TeamNote");
 const { tokenFor, buildApp } = require("./helpers");
 
 const app = buildApp();
@@ -96,6 +97,7 @@ describe("Espace ISD : recherche et fiche", () => {
     mock.method(Offer, "find", () => q([{ _id: "64b0000000000000000000b1", family: FAMILY_ID, description: "Garde", applications: [{ provider: NANNY_ID, stage: "accepted", status: "accepted" }] }]));
     mock.method(User, "find", () => q([{ _id: FAMILY_ID, firstName: "Mariam", lastName: "Traoré", role: "family" }]));
     let logFilter;
+    mock.method(TeamNote, "find", () => q([{ _id: "64b0000000000000000000n1", text: "Appelée : paiera vendredi.", remindOn: "2026-12-12", createdAt: new Date(), author: { _id: "64b0000000000000000000e1", firstName: "Équipe", lastName: "ISD" }, doneAt: null, doneBy: null }]));
     mock.method(AdminLog, "find", (f) => { logFilter = f; return q([{ action: "payment_reminded", details: { reference: "ISD-ABC234" }, admin: { firstName: "Équipe", lastName: "ISD" }, createdAt: new Date() }]); });
     const created = mock.method(AdminLog, "create", async (d) => d);
 
@@ -117,6 +119,9 @@ describe("Espace ISD : recherche et fiche", () => {
     assert.equal(r.body.support[0].excerpt.length, 160);
     assert.equal(r.body.logs[0].action, "payment_reminded");
     assert.deepEqual(logFilter.action, { $ne: "user_viewed" }, "consultations exclues du journal de la fiche");
+    assert.equal(r.body.notes[0].text, "Appelée : paiera vendredi.");
+    assert.equal(r.body.notes[0].author.name, "Équipe ISD");
+    assert.equal(r.body.me.canNote, true);
     assert.equal(created.mock.callCount(), 1);
     assert.equal(created.mock.calls[0].arguments[0].action, "user_viewed");
     assert.equal(created.mock.calls[0].arguments[0].details.userId, NANNY_ID);

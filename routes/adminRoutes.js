@@ -74,6 +74,9 @@ router.use("/exports", require("./adminExportRoutes"));
 // Prestataires à accompagner (routes/adminProviderRoutes.js).
 const providersFollowUp = require("./adminProviderRoutes");
 router.use("/providers", providersFollowUp);
+// Familles à accompagner (routes/adminFamilyRoutes.js).
+const familiesFollowUp = require("./adminFamilyRoutes");
+router.use("/families", familiesFollowUp);
 const teamNotes = require("../services/teamNotes");
 
 // ================================
@@ -86,7 +89,7 @@ router.get("/today", async (req, res) => {
     const { STATE_FILTERS } = require("./adminPaymentRoutes");
     const ReceivedPayment = require("../models/ReceivedPayment");
     const count = (Model, filter) => Model.countDocuments(filter);
-    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate] = await Promise.all([
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate, families] = await Promise.all([
       count(Invoice, { status: "submitted" }),
       count(Invoice, { status: { $in: UNPAID } }),
       count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
@@ -102,8 +105,9 @@ router.get("/today", async (req, res) => {
       teamNotes.countDue(now),
       providersFollowUp.todayCounts(now),
       count(SupportRequest, supportThread.lateFilter(now)),
+      familiesFollowUp.todayCounts(now),
     ]);
-    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate });
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate, ...families });
   } catch (err) {
     return serverError(res, err);
   }

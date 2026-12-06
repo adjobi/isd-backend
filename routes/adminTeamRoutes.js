@@ -21,7 +21,7 @@ const CATEGORIES = {
   payments: ["payment_confirmed", "payment_rejected", "payment_reminded", "received_payment_created", "received_payment_updated", "received_payment_deleted",
     "receipt_uploaded", "statement_uploaded", "statement_imported", "invoice_offered", "invoice_cancelled", "pricing_updated", "export_downloaded"],
   moderation: ["identity_approved", "identity_rejected", "photo_approved", "photo_rejected", "report_handled", "review_hidden", "review_shown",
-    "user_banned", "user_unbanned", "restriction_lifted", "deletion_suspended", "deletion_resumed"],
+    "user_banned", "user_unbanned", "restriction_lifted", "deletion_suspended", "deletion_resumed", "offer_removed", "offer_restored"],
   followUp: ["offer_reminded", "provider_nudged", "family_nudged", "offer_invited", "guarantee_notified"],
   notes: ["note_added", "note_reminder_done"],
   sensitive: ["identity_viewed", "contract_viewed", "payment_proof_viewed", "payment_receipt_viewed", "user_viewed", "blocklist_checked"],

@@ -128,6 +128,26 @@ describe("Espace ISD : recherche et fiche", () => {
     assert.equal(r.body.deletion, null);
   });
 
+  test("fiche famille : offre retirée (motif, note) ; retrait possible seulement sur une offre ouverte sans accord ; droit de modération", async () => {
+    const FAM = { _id: FAMILY_ID, role: "family", firstName: "Mariam", lastName: "Traoré", email: "m@exemple.ci", phone: "+2250701000000", createdAt: new Date() };
+    users(FAM);
+    for (const [model, fn] of [[UserActivity, "findOne"], [IdentityCheck, "findOne"]]) mock.method(model, fn, () => q(null));
+    for (const model of [Contract, Invoice, Report, SupportRequest, MissionReview, TeamNote, AdminLog]) mock.method(model, "find", () => q([]));
+    mock.method(User, "find", () => q([]));
+    mock.method(AdminLog, "create", async (d) => d);
+    const at = new Date("2026-12-05T09:00:00Z");
+    mock.method(Offer, "find", () => q([
+      { _id: "64b0000000000000000000b1", family: FAMILY_ID, status: "open", applications: [] },
+      { _id: "64b0000000000000000000b2", family: FAMILY_ID, status: "closed", applications: [], moderation: { removedAt: at, reason: "duplicate", note: "Même offre que la veille" } },
+      { _id: "64b0000000000000000000b3", family: FAMILY_ID, status: "open", applications: [{ provider: NANNY_ID, status: "accepted", stage: "accepted" }] },
+    ]));
+    const r = await as("get", `/api/admin/users/${FAMILY_ID}`, ADMIN);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(r.body.offers.map((o) => o.canRemove), [true, false, false]);
+    assert.deepEqual(r.body.offers[1].removal, { at: at.toISOString(), reasonLabel: "Doublon d'une autre offre", note: "Même offre que la veille" });
+    assert.equal(r.body.me.canModerate, true);
+  });
+
   test("fiche : suppression demandée (dates, suspension ; ni motif de l'équipe ni offres en pause) ; compte anonymisé", async () => {
     const at = new Date("2026-12-01T10:00:00Z");
     for (const [extra, expected] of [

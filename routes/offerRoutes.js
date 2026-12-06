@@ -18,6 +18,7 @@ const sanctions = require("../services/sanctions");
 const restricted = require("../middleware/restriction");
 const { maskName, hidePendingPhoto } = require("../utils/names");
 const { maskForDisplay: maskContacts } = require("../validators/contact");
+const offerModeration = require("../services/offerModeration");
 const rateLimit = require("../middleware/rateLimit");
 const trust = require("../services/trustContacts");
 const matching = require("../services/matching");
@@ -95,7 +96,7 @@ const paidFor = (o, providerId) => !!o.paidAt && !!o.acceptedProvider && idOf(o.
 function serializeForProvider(offer, userId) {
   const o = typeof offer.toObject === "function" ? offer.toObject() : { ...offer };
   const mine = (o.applications || []).find((a) => idOf(a.provider) === userId);
-  const { applications, acceptedProvider, invitations, ...rest } = o;
+  const { applications, acceptedProvider, invitations, moderation, ...rest } = o;
   const isMine = idOf(acceptedProvider) === userId;
   const myInvite = (invitations || []).find((i) => idOf(i.provider) === userId);
   return {
@@ -121,6 +122,8 @@ function serializeForFamily(offer) {
   const o = typeof offer.toObject === "function" ? offer.toObject() : { ...offer };
   return {
     ...o,
+    // Retrait par l'équipe ISD : date et motif seulement.
+    moderation: offerModeration.publicModeration(o.moderation),
     // Nom des prestataires réduit à l'initiale, sauf celui de l'accord payé
     applications: (o.applications || []).map((a) => {
       const s = apps.serializeApplication(a);
@@ -204,6 +207,7 @@ const CLOSE_TEXT = {
   withdrawn: "Cette discussion est terminée : le prestataire s'est retiré. Merci pour cet échange !",
   declined: "Cette discussion est terminée : le prestataire a décliné la proposition. Merci pour cet échange !",
   offer_closed: "La famille a fermé cette offre : cette discussion est terminée. Merci pour cet échange ! D'autres offres vous attendent.",
+  offer_removed: "L'équipe ISD a retiré cette offre : cette discussion est terminée. D'autres offres vous attendent.",
 };
 
 // Ferme la discussion d'une candidature, si elle existe (sans faire échouer l'action).
@@ -280,17 +284,17 @@ async function conclude(offer, app, acceptedBy, io) {
 
 // Ferme une offre : les candidatures en cours sont refusées ; renvoie l'envoi des avis
 // et la fermeture des discussions ouvertes.
-function closePending(offer, reason, io) {
+function closePending(offer, reason, io, { by = "family", closeReason = "offer_closed" } = {}) {
   const closed = [];
   for (const a of offer.applications) {
     if (apps.isOpen(a)) {
       closed.push({ provider: idOf(a.provider), hadDiscussion: apps.isActive(a), app: a });
-      closeApplication(a, "rejected", "offer_closed");
+      closeApplication(a, "rejected", closeReason);
     }
   }
   return async () => {
     for (const c of closed) {
-      if (c.hadDiscussion) await closeDiscussion(io, offer, c.app, "offer_closed", "family");
+      if (c.hadDiscussion) await closeDiscussion(io, offer, c.app, closeReason, by);
       await notify(c.provider, "Offre fermée", reason, "booking_rejected", offer._id);
     }
   };
@@ -505,6 +509,7 @@ router.delete("/:id", auth, async (req, res) => {
     const offer = await Offer.findById(req.params.id);
     if (!offer) return res.status(404).json({ message: "Offre introuvable" });
     if (idOf(offer.family) !== req.user.id) return res.status(403).json({ message: "Non autorisé" });
+    if (offerModeration.isRemoved(offer)) return res.status(409).json({ code: "offer_removed", message: "Cette offre a été retirée par l'équipe ISD : elle ne peut pas être supprimée. Écrivez-nous depuis la rubrique Aide." });
     // Accord conclu ou facture émise : l'offre reste (historique, engagements, paiement).
     if (offer.acceptedProvider || offer.applications.some((a) => a.status === "accepted") || await Invoice.exists({ offerId: offer._id })) {
       return res.status(409).json({ code: "offer_agreed", message: "Cette offre a un accord conclu : elle ne peut plus être supprimée." });
@@ -536,7 +541,12 @@ router.post("/:id/apply", auth, restricted, applyLimiter, async (req, res) => {
     if (offer.targetProvider) {
       return res.status(400).json({ message: "Proposition directe : répondez à la famille dans la discussion." });
     }
-    const previous = offer.applications.find((a) => idOf(a.provider) === req.user.id);
+    let previous = offer.applications.find((a) => idOf(a.provider) === req.user.id);
+    // Candidature fermée par un retrait de l'équipe, offre remise en ligne depuis : nouvelle candidature possible.
+    if (previous && previous.closedReason === "offer_removed") {
+      offer.applications = offer.applications.filter((a) => a !== previous);
+      previous = null;
+    }
     if (previous) {
       return res.status(400).json({ message: apps.stageOf(previous) === "withdrawn" ? "Vous vous êtes retiré de cette offre : vous ne pouvez plus y candidater." : "Vous avez déjà candidaté" });
     }
@@ -883,5 +893,6 @@ router.delete("/:id/withdraw", auth, applyLimiter, withdraw);
 router.post("/:id/withdraw", auth, applyLimiter, withdraw);
 
 module.exports = router;
+module.exports.closePending = closePending;
 
 module.exports.limiters = { offerWriteLimiter, directOfferLimiter, applyLimiter };

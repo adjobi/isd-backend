@@ -257,6 +257,23 @@ describe("Barrière « avant de postuler » (403 trust_contacts_required)", () =
     assert.equal(tutor.status, 201, "répétiteur jamais concerné");
   });
 
+  test("offre retirée puis remise en ligne : nouvelle candidature possible ; un retrait volontaire reste définitif", async () => {
+    setup({ contacts: null });
+    const old = { provider: TUTOR, status: "rejected", stage: "rejected", closedReason: "offer_removed", message: "" };
+    const offer = appliedOffer({ serviceType: "tutor", applications: [old] });
+    mock.method(Offer, "findById", async () => offer);
+    const again = await as(TUTOR, "post", `/api/offers/${OFFER}/apply`, { message: "Toujours disponible le soir." });
+    assert.equal(again.status, 201, JSON.stringify(again.body));
+    assert.deepEqual(offer.applications.map((a) => [a.status, a.stage]), [["pending", "applied"]]);
+
+    setup({ contacts: null });
+    const gone = appliedOffer({ serviceType: "tutor", applications: [{ provider: TUTOR, status: "withdrawn", stage: "withdrawn", closedReason: "withdrawn" }] });
+    mock.method(Offer, "findById", async () => gone);
+    const refused = await as(TUTOR, "post", `/api/offers/${OFFER}/apply`, {});
+    assert.equal(refused.status, 400);
+    assert.equal(gone.applications.length, 1);
+  });
+
   test("accord sur la mission, salaire, acceptation : bloqués pour la nounou ; retirer son accord reste possible", async () => {
     setup({ contacts: null });
     mock.method(ChatSession, "findOne", async () => null);

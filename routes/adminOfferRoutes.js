@@ -22,6 +22,9 @@ const matching = require("../services/matching");
 const Notification = require("../models/Notification");
 const UserActivity = require("../models/UserActivity");
 const { pageOf, paged, cut } = require("../utils/paging");
+const Invoice = require("../models/Invoice");
+const User = require("../models/User");
+const offerModeration = require("../services/offerModeration");
 
 const DAY_MS = 24 * 3600 * 1000;
 const NOCANDIDATE_DAYS = 3;
@@ -30,7 +33,7 @@ const STALLED_DAYS = 5;
 const STALLED_MAX_DAYS = 60;
 const REMIND_GAP_MS = 72 * 3600 * 1000; // une relance de l'équipe par personne et par offre
 const TEAM_INVITES_PER_DAY = 3; // invitations de l'équipe reçues par un même prestataire sur 24 h
-const VIEWS = ["nocandidate", "unanswered", "stalled"];
+const VIEWS = ["nocandidate", "unanswered", "stalled", "removed"];
 const ago = (now, days) => new Date(now.getTime() - days * DAY_MS);
 const daysSince = (now, d) => (d ? Math.floor((now - new Date(d)) / DAY_MS) : null);
 const idOf = (v) => (v?._id ? String(v._id) : v ? String(v) : null);
@@ -44,6 +47,7 @@ const FILTERS = {
   nocandidate: (now) => ({ status: "open", targetProvider: null, "applications.0": { $exists: false }, createdAt: { $lt: ago(now, NOCANDIDATE_DAYS) } }),
   unanswered: (now) => ({ status: "open", applications: { $elemMatch: appliedMatch(ago(now, UNANSWERED_DAYS)) } }),
   // Avant la date de début : la facture (et ses relances) prend le relais ensuite.
+  removed: () => ({ "moderation.removedAt": { $ne: null } }),
   stalled: (now) => ({
     status: { $in: ["discussion", "active"] }, startDate: null, isPaid: false,
     $or: [
@@ -51,6 +55,14 @@ const FILTERS = {
       { lastMessageAt: null, createdAt: { $lt: ago(now, STALLED_DAYS), $gte: ago(now, STALLED_MAX_DAYS) } },
     ],
   }),
+};
+
+const audit = async (req, action, details) => {
+  try {
+    await AdminLog.create({ admin: req.user.id, action, ip: req.ip || "", details });
+  } catch (err) {
+    console.error("journal admin", action, err.message);
+  }
 };
 
 const serverError = (res, err) => {
@@ -88,12 +100,13 @@ async function todayCounts(now = new Date()) {
 }
 
 async function counts(now) {
-  const [nocandidate, unanswered, stalled] = await Promise.all([
+  const [nocandidate, unanswered, stalled, removed] = await Promise.all([
     Offer.countDocuments(FILTERS.nocandidate(now)),
     Offer.countDocuments(FILTERS.unanswered(now)),
     ChatSession.countDocuments(FILTERS.stalled(now)),
+    Offer.countDocuments(FILTERS.removed()),
   ]);
-  return { nocandidate, unanswered, stalled };
+  return { nocandidate, unanswered, stalled, removed };
 }
 
 const offerInfo = (o, now) => ({
@@ -135,6 +148,22 @@ router.get("/", async (req, res) => {
       return res.json({ ...base, items, hasMore });
     }
 
+    if (view === "removed") {
+      const { items: offers, hasMore } = cut(await paged(Offer.find(FILTERS.removed())
+        .select("family serviceType duration city createdAt moderation").sort({ "moderation.removedAt": -1 }), page).lean());
+      const party = await partiesOf(offers.map((o) => ({ family: o.family })));
+      const authors = await User.find({ _id: { $in: [...new Set(offers.map((o) => idOf(o.moderation?.removedBy)).filter(Boolean))] } }).select("firstName lastName").lean();
+      const authorOf = new Map((authors || []).map((u) => [String(u._id), `${u.firstName || ""} ${u.lastName || ""}`.trim() || "Équipe ISD"]));
+      const items = offers.map((o) => ({
+        ...offerInfo(o, now), family: party(o.family),
+        removal: {
+          at: o.moderation.removedAt, reason: o.moderation.reason, reasonLabel: offerModeration.REASONS[o.moderation.reason] || offerModeration.REASONS.other,
+          note: o.moderation.note || "", by: authorOf.get(idOf(o.moderation.removedBy)) || "Équipe ISD",
+        },
+      }));
+      return res.json({ ...base, items, hasMore, reasons: offerModeration.REASONS });
+    }
+
     const sort = { createdAt: 1 };
     const { items: offers, hasMore } = cut(await paged(Offer.find(FILTERS[view](now))
       .select("family serviceType duration city createdAt applications invitations").sort(sort), page).lean());
@@ -154,7 +183,7 @@ router.get("/", async (req, res) => {
         reminded: { family: at }, canRemind: { family: remindable(at, now) },
       };
     });
-    return res.json({ ...base, items, hasMore });
+    return res.json({ ...base, items, hasMore, reasons: offerModeration.REASONS });
   } catch (err) {
     return serverError(res, err);
   }
@@ -316,6 +345,76 @@ router.post("/:offerId/invite/:providerId", requireRight("followUp"), async (req
       console.error("notification famille (invitations de l'équipe)", err.message);
     }
     return res.status(201).json({ message: "Invitation envoyée au prestataire.", invitesLeft: invitesLeft(offer) });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+// ================================
+// RETIRER UNE OFFRE / LA REMETTRE EN LIGNE (Administrateur, Modération)
+// ================================
+// Corps : { reason (clé de offerModeration.REASONS), note? (interne, jamais montrée à la famille) }.
+router.post("/:offerId/remove", requireRight("moderation"), async (req, res) => {
+  try {
+    const { offerId } = req.params;
+    if (!mongoose.isValidObjectId(offerId)) return res.status(404).json({ message: "Offre introuvable" });
+    const reason = req.body?.reason;
+    const note = req.body?.note === undefined || req.body?.note === null ? "" : req.body.note;
+    const errors = {};
+    if (typeof reason !== "string" || !offerModeration.REASONS[reason]) errors.reason = "Choisissez un motif.";
+    if (typeof note !== "string" || note.trim().length > offerModeration.NOTE_MAX) errors.note = `Note trop longue (${offerModeration.NOTE_MAX} caractères au plus).`;
+    if (Object.keys(errors).length) return res.status(400).json({ message: Object.values(errors)[0], errors });
+    const offer = await Offer.findById(offerId);
+    if (!offer) return res.status(404).json({ message: "Offre introuvable" });
+    if (offerModeration.isRemoved(offer)) return res.status(409).json({ message: "Cette offre est déjà retirée." });
+    if (offer.acceptedProvider || (offer.applications || []).some((a) => a.status === "accepted") || await Invoice.exists({ offerId: offer._id })) {
+      return res.status(409).json({ message: "Cette offre a un accord conclu : la mise en relation se traite depuis Factures ou Missions, pas en retirant l'offre." });
+    }
+    if (offer.status !== "open") return res.status(409).json({ message: "Cette offre est déjà fermée par la famille." });
+    const now = new Date();
+    const io = req.app.get("io");
+    const { closePending } = require("./offerRoutes");
+    const sendNotices = closePending(offer, "L'équipe ISD a retiré cette offre.", io, { by: "system", closeReason: "offer_removed" });
+    offer.status = "closed";
+    offer.moderation = { removedAt: now, removedBy: req.user.id, reason, note: note.trim(), restoredAt: null, restoredBy: null };
+    await offer.save();
+    await sendNotices();
+    const label = offerModeration.REASONS[reason];
+    try {
+      await Notification.create({
+        userId: offer.family, type: "system_alert", title: "Votre offre a été retirée",
+        message: `L'équipe ISD a retiré votre offre. Motif : ${label}. Vous pensez que c'est une erreur ? Écrivez-nous depuis la rubrique Aide.`,
+        metadata: { kind: "offer_removed", offerId: String(offer._id) },
+      });
+    } catch (err) {
+      console.error("retrait d'offre (notification)", err.message);
+    }
+    await audit(req, "offer_removed", { offerId: String(offer._id), userId: idOf(offer.family), reason, note: note.trim() });
+    return res.json({ message: "Offre retirée : la famille et les candidats sont prévenus.", removal: { at: now, reason, reasonLabel: label } });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+router.post("/:offerId/restore", requireRight("moderation"), async (req, res) => {
+  try {
+    const { offerId } = req.params;
+    if (!mongoose.isValidObjectId(offerId)) return res.status(404).json({ message: "Offre introuvable" });
+    const now = new Date();
+    const offer = await Offer.findOneAndUpdate({ _id: offerId, "moderation.removedAt": { $ne: null }, acceptedProvider: null },
+      { $set: { status: "open", "moderation.removedAt": null, "moderation.restoredAt": now, "moderation.restoredBy": req.user.id } }, { new: true }).select("family").lean();
+    if (!offer) return res.status(409).json({ message: "Cette offre n'est pas retirée (ou a été remise en ligne entre-temps)." });
+    try {
+      await Notification.create({
+        userId: offer.family, type: "system_alert", title: "Votre offre est de nouveau en ligne",
+        message: "L'équipe ISD a remis votre offre en ligne. Les prestataires peuvent de nouveau postuler.",
+        metadata: { kind: "offer_restored", offerId: String(offerId) },
+      });
+    } catch (err) {
+      console.error("remise en ligne (notification)", err.message);
+    }
+    await audit(req, "offer_restored", { offerId: String(offerId), userId: idOf(offer.family) });
+    return res.json({ message: "Offre remise en ligne : la famille est prévenue." });
   } catch (err) {
     return serverError(res, err);
   }

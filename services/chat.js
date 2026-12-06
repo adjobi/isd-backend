@@ -18,6 +18,7 @@ const WELCOME = [
 ].join("\n\n");
 
 // Discussion ouverte par « Discuter » (ou par une proposition directe).
+const REOPENED_TEXT = "L'offre est de nouveau en ligne : la discussion reprend. Pour votre sécurité, les coordonnées restent interdites ici jusqu'au paiement de la facture ISD.";
 const WELCOME_DISCUSSION = [
   "Bienvenue dans votre discussion ISD 👋",
   "Parlez d'abord de la mission : les tâches, les horaires, les enfants, l'expérience, les matières. Quand la mission vous convient, appuyez chacun sur « Je suis d'accord sur la mission » : vous pourrez alors convenir du salaire.",
@@ -140,6 +141,16 @@ class LegacyIndexError extends Error {
 // Ouvre (idempotent) la discussion d'un couple (offre, prestataire), avec un message d'accueil ISD.
 async function openSession(offer, providerId, { status = "discussion", welcome = WELCOME_DISCUSSION, sessionId = null } = {}) {
   const existing = await findSession(offer._id, providerId);
+  // Offre retirée par l'équipe puis remise en ligne : la discussion (une par offre et prestataire) reprend.
+  if (existing && existing.status === "closed" && existing.closedReason === "offer_removed") {
+    existing.status = status;
+    existing.closedReason = null;
+    existing.closedBy = null;
+    existing.lastMessageAt = new Date();
+    await existing.save();
+    await systemMessage(existing, REOPENED_TEXT);
+    return existing;
+  }
   if (existing) return existing;
   let session;
   try {

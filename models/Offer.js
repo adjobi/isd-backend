@@ -50,6 +50,19 @@ const offerSchema = new mongoose.Schema(
       enum: ["open", "closed"],
       default: "open",
     },
+    // Retrait par l'équipe ISD (services/offerModeration.js) : offre fermée, motif montré à la
+    // famille ; la note et l'auteur restent internes. Absent tant que l'offre n'a jamais été retirée.
+    moderation: {
+      type: new mongoose.Schema({
+        removedAt: { type: Date, default: null },
+        removedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+        reason: { type: String, default: null },
+        note: { type: String, default: "", maxlength: 300 },
+        restoredAt: { type: Date, default: null },
+        restoredBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      }, { _id: false }),
+      default: undefined,
+    },
     // Accord conclu (candidature acceptée) : base de la facture ISD (Phase 5)
     acceptedProvider: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     agreedPrice: { type: Number, default: null },

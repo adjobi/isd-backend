@@ -71,7 +71,7 @@ describe("Espace ISD : offres en attente", () => {
     const res = await get("/api/admin/offers");
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.view, "unanswered");
-    assert.deepEqual(res.body.counts, { nocandidate: 1, unanswered: 2, stalled: 3 });
+    assert.deepEqual(res.body.counts, { nocandidate: 1, unanswered: 2, stalled: 3, removed: 1 });
     assert.equal(filter.status, "open");
     assert.equal(filter.applications.$elemMatch.stage, "applied");
     assert.ok(Date.now() - filter.applications.$elemMatch.appliedAt.$lt.getTime() >= 3 * DAY - 1000);

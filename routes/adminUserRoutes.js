@@ -4,6 +4,7 @@
 // enfant (chiffrée, réservée à la mission), contacts de confiance (lisibles dans le contrat,
 // lecture journalisée), traces anti-fraude détaillées. Chaque ouverture de fiche est journalisée.
 const express = require("express");
+const offerModeration = require("../services/offerModeration");
 const mongoose = require("mongoose");
 const router = express.Router();
 const User = require("../models/User");
@@ -119,7 +120,7 @@ router.get("/:userId", async (req, res) => {
       MissionReview.find(isProvider ? { provider: u._id } : { family: u._id }).sort({ createdAt: -1 }).limit(LIST_LIMIT).select("rating comment status createdAt family provider").lean(),
       isProvider
         ? Offer.find({ "applications.provider": u._id }).sort({ createdAt: -1 }).limit(LIST_LIMIT).select("family description serviceType status createdAt applications").lean()
-        : Offer.find({ family: u._id }).sort({ createdAt: -1 }).limit(LIST_LIMIT).select("description serviceType duration status createdAt applications acceptedProvider agreedPrice agreedUnit").lean(),
+        : Offer.find({ family: u._id }).sort({ createdAt: -1 }).limit(LIST_LIMIT).select("description serviceType duration status createdAt applications acceptedProvider agreedPrice agreedUnit moderation").lean(),
       // Notes internes de l'équipe (jamais montrées à la personne).
       TeamNote.find({ user: u._id }).sort({ createdAt: -1 }).limit(NOTES_LIMIT).populate("author", "firstName lastName").populate("doneBy", "firstName lastName").lean(),
     ]);
@@ -180,6 +181,9 @@ router.get("/:userId", async (req, res) => {
         : offers.map((o) => ({
           _id: o._id, description: o.description, serviceType: o.serviceType, duration: o.duration || null, offerStatus: o.status, createdAt: o.createdAt,
           applications: (o.applications || []).length, hasAgreement: !!o.acceptedProvider, agreedPrice: o.agreedPrice || null, unit: o.agreedUnit || null,
+          // Retrait par l'équipe (Modération) : possible sur une offre ouverte sans accord.
+          removal: o.moderation?.removedAt ? { at: o.moderation.removedAt, reasonLabel: offerModeration.REASONS[o.moderation.reason] || offerModeration.REASONS.other, note: o.moderation.note || "" } : null,
+          canRemove: o.status === "open" && !o.acceptedProvider && !(o.applications || []).some((a) => a.status === "accepted"),
         })),
       reports: [
         ...reportsAgainst.map((r) => ({ _id: r._id, direction: "against", kind: r.kind, reason: r.reason, reasonLabel: REASON_LABELS[r.reason] || null, status: r.status, createdAt: r.createdAt, other: r.byRole === "system" ? null : party(r.by) })),
@@ -189,7 +193,7 @@ router.get("/:userId", async (req, res) => {
       reviews: reviews.map((r) => ({ _id: r._id, rating: r.rating, comment: r.comment || "", status: r.status, createdAt: r.createdAt, other: party(isProvider ? r.family : r.provider) })),
       notes: (notes || []).map(noteItem),
       // Droits du membre connecté sur cette fiche (boutons affichés).
-      me: { canNote: can(req.adminRole, "notes") },
+      me: { canNote: can(req.adminRole, "notes"), canModerate: can(req.adminRole, "moderation") },
       logs: logs.map((l) => ({ _id: l._id, action: l.action, createdAt: l.createdAt, admin: l.admin ? { firstName: l.admin.firstName, lastName: l.admin.lastName } : null, details: l.details || {} })),
     };
 

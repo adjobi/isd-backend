@@ -80,6 +80,8 @@ router.use("/families", familiesFollowUp);
 // Suivi des garanties de remplacement (routes/adminGuaranteeRoutes.js).
 const guaranteesFollowUp = require("./adminGuaranteeRoutes");
 router.use("/guarantees", guaranteesFollowUp);
+// Activité de l'équipe, Administrateur seulement (routes/adminTeamRoutes.js).
+router.use("/team-activity", require("./adminTeamRoutes"));
 const teamNotes = require("../services/teamNotes");
 
 // ================================

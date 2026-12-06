@@ -59,7 +59,7 @@ describe("Espace ISD : rôles de l'équipe", () => {
     team();
     const legacy = await call("get", "/api/admin/me", "legacy");
     assert.equal(legacy.status, 200);
-    assert.deepEqual(legacy.body, { role: "admin", roleLabel: "Administrateur", can: { payments: true, moderation: true, identityImages: true, pricing: true, followUp: true, notes: true } });
+    assert.deepEqual(legacy.body, { role: "admin", roleLabel: "Administrateur", can: { payments: true, moderation: true, identityImages: true, pricing: true, followUp: true, notes: true, teamActivity: true } });
     const viewer = await call("get", "/api/admin/me", "viewer");
     assert.equal(viewer.body.roleLabel, "Lecture seule");
     assert.ok(Object.values(viewer.body.can).every((v) => v === false));

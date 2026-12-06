@@ -77,6 +77,9 @@ router.use("/providers", providersFollowUp);
 // Familles à accompagner (routes/adminFamilyRoutes.js).
 const familiesFollowUp = require("./adminFamilyRoutes");
 router.use("/families", familiesFollowUp);
+// Suivi des garanties de remplacement (routes/adminGuaranteeRoutes.js).
+const guaranteesFollowUp = require("./adminGuaranteeRoutes");
+router.use("/guarantees", guaranteesFollowUp);
 const teamNotes = require("../services/teamNotes");
 
 // ================================
@@ -89,7 +92,7 @@ router.get("/today", async (req, res) => {
     const { STATE_FILTERS } = require("./adminPaymentRoutes");
     const ReceivedPayment = require("../models/ReceivedPayment");
     const count = (Model, filter) => Model.countDocuments(filter);
-    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate, families] = await Promise.all([
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate, families, guarantees] = await Promise.all([
       count(Invoice, { status: "submitted" }),
       count(Invoice, { status: { $in: UNPAID } }),
       count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
@@ -106,8 +109,9 @@ router.get("/today", async (req, res) => {
       providersFollowUp.todayCounts(now),
       count(SupportRequest, supportThread.lateFilter(now)),
       familiesFollowUp.todayCounts(now),
+      guaranteesFollowUp.todayCounts(now),
     ]);
-    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate, ...families });
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate, ...families, ...guarantees });
   } catch (err) {
     return serverError(res, err);
   }

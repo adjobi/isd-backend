@@ -14,5 +14,8 @@ const adminLogSchema = new mongoose.Schema(
   { timestamps: { createdAt: true, updatedAt: false } }
 );
 adminLogSchema.index({ createdAt: -1 });
+// Filtres du journal (membre, action) : la date reste le tri.
+adminLogSchema.index({ admin: 1, createdAt: -1 });
+adminLogSchema.index({ action: 1, createdAt: -1 });
 
 module.exports = mongoose.model("AdminLog", adminLogSchema);

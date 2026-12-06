@@ -10,6 +10,7 @@ const Offer = require("../models/Offer");
 const User = require("../models/User");
 const Setting = require("../models/Setting");
 const AdminLog = require("../models/AdminLog");
+const logFilter = require("../services/adminLogFilter");
 const Report = require("../models/Report");
 const MissionReview = require("../models/MissionReview");
 const SupportRequest = require("../models/SupportRequest");
@@ -937,11 +938,26 @@ router.post("/photos/:userId/reject", requireRight("moderation"), (req, res) => 
 // ================================
 // JOURNAL DES ACTIONS (les plus récentes d'abord, par pages)
 // ================================
+// Filtres facultatifs (services/adminLogFilter.js) : admin (id ou « system »), category (catégorie ou
+// action), from / to (AAAA-MM-JJ), userId (personne concernée), reference (facture ISD-…).
+// Réponse : membres de l'équipe (pour le filtre) et noms des personnes citées, sans coordonnées.
 router.get("/logs", async (req, res) => {
   try {
+    const { filter, applied, error } = await logFilter.buildFilter(req.query);
+    if (error) return res.status(400).json({ message: error });
     const page = pageOf(req);
-    const { items: logs, hasMore } = cut(await paged(AdminLog.find().sort({ createdAt: -1 }), page).populate("admin", "firstName lastName email").lean());
-    return res.json({ logs, page, hasMore });
+    const { items: logs, hasMore } = cut(await paged(AdminLog.find(filter).sort({ createdAt: -1 }), page).populate("admin", "firstName lastName").lean());
+    const personName = (u) => `${u.firstName || ""} ${u.lastName || ""}`.trim() || "Équipe ISD";
+    const ids = [...new Set(logs.flatMap((l) => [l.details?.userId, l.details?.providerId]).filter((v) => v && mongoose.isValidObjectId(v)).map(String))];
+    const [members, people] = await Promise.all([
+      page === 1 ? User.find({ $or: [{ isAdmin: true }, { teamOnly: true }] }).select("firstName lastName").sort({ firstName: 1 }).lean() : null,
+      ids.length ? User.find({ _id: { $in: ids } }).select("firstName lastName role deletedAt").lean() : [],
+    ]);
+    return res.json({
+      logs, page, hasMore, filters: applied,
+      ...(members ? { members: members.map((u) => ({ _id: u._id, name: personName(u) })) } : {}),
+      people: Object.fromEntries((people || []).map((u) => [String(u._id), { name: u.deletedAt ? "Compte supprimé" : personName(u), role: u.role }])),
+    });
   } catch (err) {
     return serverError(res, err);
   }

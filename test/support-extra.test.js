@@ -85,16 +85,16 @@ describe("Aide et contact : cas complémentaires", () => {
 
   test("réponse admin de 1000 caractères exactement : acceptée, notification tronquée à 140", async () => {
     isAdmin(true);
-    let set;
-    mock.method(SupportRequest, "findOneAndUpdate", (f, u) => { set = u.$set; return chain({ _id: "64b0000000000000000000c1", user: FAMILY, topic: "other", ...u.$set }, {}); });
+    let pushed;
+    mock.method(SupportRequest, "findOneAndUpdate", (f, u) => { pushed = u.$push.thread; return chain({ _id: "64b0000000000000000000c1", user: FAMILY, topic: "other", message: "Question", createdAt: new Date(), ...u.$set, thread: [pushed] }, {}); });
     const notes = [];
     mock.method(Notification, "create", async (n) => { notes.push(n); return n; });
     mock.method(AdminLog, "create", async (l) => l);
     const res = await request(app).post("/api/admin/support/64b0000000000000000000c1/reply").set("Authorization", auth(ADMIN)).send({ text: "y".repeat(1000) });
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.equal(set.reply.text.length, 1000);
-    assert.equal(String(set.reply.by), ADMIN);
-    assert.equal(res.body.request.reply.text.length, 1000);
+    assert.equal(pushed.text.length, 1000);
+    assert.equal(String(pushed.by), ADMIN);
+    assert.equal(res.body.request.messages[1].text.length, 1000);
     assert.equal(notes[0].message.length, 140);
     assert.ok(notes[0].message.endsWith("…"));
   });
@@ -116,7 +116,7 @@ describe("Aide et contact : cas complémentaires", () => {
     assert.equal(logs.mock.callCount(), 0);
   });
 
-  test("filtre ?status : answered, open par défaut, valeur inconnue ou objet → open", async () => {
+  test("filtre ?status : answered, closed, open par défaut, valeur inconnue ou objet → open", async () => {
     isAdmin(true);
     const filters = [];
     const calls = {};
@@ -127,16 +127,17 @@ describe("Aide et contact : cas complémentaires", () => {
     const answered = await get("?status=answered");
     assert.equal(answered.status, 200, JSON.stringify(answered.body));
     assert.equal(answered.body.status, "answered");
-    assert.deepEqual(calls.sort, { createdAt: -1 });
+    assert.deepEqual(calls.sort, { updatedAt: -1 });
     assert.equal(answered.body.open, 3);
+    assert.equal((await get("?status=closed")).body.status, "closed");
     assert.equal(answered.body.requests[0].topicLabel, "Mon compte");
 
     const def = await get("");
     assert.equal(def.body.status, "open");
     assert.equal(def.body.open, 3);
-    assert.deepEqual(calls.sort, { createdAt: 1 }); // les plus anciennes d'abord
+    assert.deepEqual(calls.sort, { waitingSince: 1, createdAt: 1 }); // la plus longue attente d'abord
 
-    for (const qs of ["?status=closed", "?status[$ne]=open", "?status[]=answered&status[]=open"]) {
+    for (const qs of ["?status=archived", "?status[$ne]=open", "?status[]=answered&status[]=open"]) {
       const r = await get(qs);
       assert.equal(r.status, 200, qs);
       assert.equal(r.body.status, "open", qs);

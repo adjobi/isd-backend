@@ -18,6 +18,7 @@ const identityCrypto = require("../utils/identityCrypto");
 const { DOC_TYPES, NAME_CHANGED_REASON } = require("../services/identity");
 const Notification = require("../models/Notification");
 const { TOPIC_LABELS, cleanText, contactInfo } = require("./supportRoutes");
+const supportThread = require("../services/supportThread");
 const { containsChatContact } = require("../validators/contact");
 
 // Textes de l'équipe envoyés aux utilisateurs : aucune coordonnée, sauf celles d'ISD.
@@ -85,7 +86,7 @@ router.get("/today", async (req, res) => {
     const { STATE_FILTERS } = require("./adminPaymentRoutes");
     const ReceivedPayment = require("../models/ReceivedPayment");
     const count = (Model, filter) => Model.countDocuments(filter);
-    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers] = await Promise.all([
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate] = await Promise.all([
       count(Invoice, { status: "submitted" }),
       count(Invoice, { status: { $in: UNPAID } }),
       count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
@@ -100,8 +101,9 @@ router.get("/today", async (req, res) => {
       offersFollowUp.todayCounts(now),
       teamNotes.countDue(now),
       providersFollowUp.todayCounts(now),
+      count(SupportRequest, supportThread.lateFilter(now)),
     ]);
-    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers });
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate });
   } catch (err) {
     return serverError(res, err);
   }
@@ -457,17 +459,33 @@ router.post("/reports/:reportId/handle", requireRight("moderation"), async (req,
 // ================================
 const SUPPORT_USER = ["user", "firstName lastName phone email role city commune"];
 const SUPPORT_REPLIER = ["reply.by", "firstName lastName"];
-const serializeSupport = (r) => ({ ...r, topicLabel: TOPIC_LABELS[r.topic] });
+const SUPPORT_THREAD = ["thread.by", "firstName lastName"];
+const SUPPORT_CLOSER = ["closedBy", "firstName lastName"];
+const SUPPORT_STATUSES = ["open", "answered", "closed"];
+// Fil complet (avec le membre de l'équipe qui a écrit), attente calculée par le serveur.
+const serializeSupport = (r, now = new Date()) => {
+  const hours = r.status === "open" ? supportThread.waitingHours(r, now) : null;
+  return {
+    ...r, topicLabel: TOPIC_LABELS[r.topic], messages: supportThread.messagesOf(r),
+    waitingHours: hours, late: hours != null && hours >= supportThread.LATE_HOURS,
+  };
+};
+const populateSupport = (query) => query.populate(...SUPPORT_USER).populate(...SUPPORT_REPLIER).populate(...SUPPORT_THREAD).populate(...SUPPORT_CLOSER);
 
 router.get("/support", async (req, res) => {
   try {
-    const status = req.query.status === "answered" ? "answered" : "open";
+    const status = SUPPORT_STATUSES.includes(req.query.status) ? req.query.status : "open";
     const page = pageOf(req);
-    const { items: list, hasMore } = cut(await paged(SupportRequest.find({ status }).sort({ createdAt: status === "open" ? 1 : -1 }), page)
-      .populate(...SUPPORT_USER).populate(...SUPPORT_REPLIER).lean());
-    // Compteur des demandes en attente, quel que soit l'onglet affiché.
-    const open = await SupportRequest.countDocuments({ status: "open" });
-    return res.json({ status, open, page, hasMore, requests: list.map(serializeSupport) });
+    // En attente : la plus ancienne attente d'abord.
+    const sort = status === "open" ? { waitingSince: 1, createdAt: 1 } : { updatedAt: -1 };
+    const { items: list, hasMore } = cut(await populateSupport(paged(SupportRequest.find({ status }).sort(sort), page)).lean());
+    // Compteurs des demandes en attente, quel que soit l'onglet affiché.
+    const now = new Date();
+    const [open, late] = await Promise.all([
+      SupportRequest.countDocuments({ status: "open" }),
+      SupportRequest.countDocuments(supportThread.lateFilter(now)),
+    ]);
+    return res.json({ status, open, late, page, hasMore, requests: list.map((r) => serializeSupport(r, now)) });
   } catch (err) {
     return serverError(res, err);
   }
@@ -485,20 +503,22 @@ router.post("/support/:supportId/reply", requireRight("moderation"), async (req,
         errors: { text: "Retirez les coordonnées" },
       });
     }
-    // Mise à jour atomique : une seule réponse par demande, jamais sur sa propre demande
+    // Mise à jour atomique : on répond à une demande en attente, jamais à la sienne
     // (deux membres de l'équipe qui répondent en même temps : le second reçoit 409).
-    const request = await SupportRequest.findOneAndUpdate(
+    const now = new Date();
+    const request = await populateSupport(SupportRequest.findOneAndUpdate(
       { _id: req.params.supportId, status: "open", user: { $ne: req.user.id } },
-      { $set: { status: "answered", reply: { text, by: req.user.id, at: new Date() } } },
+      { $set: { status: "answered", lastTeamAt: now, waitingSince: null }, $push: { thread: { from: "team", text, by: req.user.id, at: now } } },
       { new: true }
-    ).populate(...SUPPORT_USER).populate(...SUPPORT_REPLIER).lean();
+    )).lean();
     if (!request) {
       const existing = await SupportRequest.findById(req.params.supportId).select("user status").lean();
       if (!existing) return res.status(404).json({ message: "Demande introuvable" });
       if (String(existing.user) === String(req.user.id)) {
         return res.status(403).json({ message: "C'est votre propre demande : un autre membre de l'équipe doit y répondre." });
       }
-      return res.status(409).json({ message: "Cette demande a déjà reçu une réponse." });
+      if (existing.status === "closed") return res.status(409).json({ message: "Cet échange est terminé." });
+      return res.status(409).json({ message: "Un membre de l'équipe vient de répondre : la personne n'a pas encore répondu à son tour." });
     }
     const userId = request.user?._id || request.user;
     await Notification.create({
@@ -506,11 +526,34 @@ router.post("/support/:supportId/reply", requireRight("moderation"), async (req,
       message: text.length > 140 ? `${text.slice(0, 139)}…` : text, metadata: { support: String(request._id) },
     }).catch((e) => console.error("notification support", e.message));
     await audit(req, "support_replied", { supportId: String(request._id), userId: String(userId), topic: request.topic, textLength: text.length });
-    return res.json({ request: serializeSupport(request) });
+    return res.json({ request: serializeSupport(request, now) });
   } catch (err) {
     return serverError(res, err);
   }
 });
+
+// Clore l'échange : la personne ne peut plus y répondre (elle peut envoyer une nouvelle demande).
+router.post("/support/:supportId/close", requireRight("moderation"), async (req, res) => {
+  try {
+    const now = new Date();
+    const request = await populateSupport(SupportRequest.findOneAndUpdate(
+      { _id: req.params.supportId, status: { $ne: "closed" } },
+      { $set: { status: "closed", closedAt: now, closedBy: req.user.id, waitingSince: null } },
+      { new: true }
+    )).lean();
+    if (!request) {
+      const exists = await SupportRequest.exists({ _id: req.params.supportId });
+      return exists ? res.status(409).json({ message: "Cet échange est déjà terminé." }) : res.status(404).json({ message: "Demande introuvable" });
+    }
+    await audit(req, "support_closed", { supportId: String(request._id), userId: String(request.user?._id || request.user), topic: request.topic });
+    return res.json({ request: serializeSupport(request, now) });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+// Réponses types (routes/adminSupportTemplateRoutes.js).
+router.use("/support-templates", require("./adminSupportTemplateRoutes")({ hasForeignContact, cleanText, audit }));
 
 // ================================
 // AVIS DES FAMILLES (modération : publiés d'office, masquables avec motif)

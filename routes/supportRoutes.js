@@ -1,13 +1,16 @@
 // Aide et contact :
 //   GET  /api/public/contact    → moyens de contacter ISD (WhatsApp, email) : monté dans publicRoutes
 //   POST /api/support           { topic, message } → demande à l'équipe ISD (5 par heure au plus)
-//   GET  /api/support           → mes demandes et les réponses de l'équipe
+//   GET  /api/support           → mes demandes et l'échange avec l'équipe
+//   POST /api/support/:id/reply { message } → répondre à l'équipe (échange suivi)
 const express = require("express");
 const router = express.Router();
 const auth = require("../middleware/authMiddleware");
 const SupportRequest = require("../models/SupportRequest");
 const User = require("../models/User");
 const Notification = require("../models/Notification");
+const mongoose = require("mongoose");
+const thread = require("../services/supportThread");
 
 const TOPICS = ["payment", "mission", "account", "other"];
 const TOPIC_LABELS = { payment: "Paiement", mission: "Mission", account: "Mon compte", other: "Autre question" };
@@ -51,10 +54,16 @@ function readRequest(body) {
   return Object.keys(errors).length ? { errors } : { topic, message };
 }
 
-const serialize = (r) => ({
-  id: String(r._id), topic: r.topic, topicLabel: TOPIC_LABELS[r.topic], message: r.message, status: r.status,
-  reply: r.reply?.text ? { text: r.reply.text, at: r.reply.at } : null, createdAt: r.createdAt,
-});
+// Côté utilisateur : l'équipe signe « Équipe ISD », jamais le nom du membre.
+const serialize = (r, now = new Date()) => {
+  const messages = thread.messagesOf(r).map((m) => ({ from: m.from, text: m.text, at: m.at }));
+  const lastTeam = [...messages].reverse().find((m) => m.from === "team");
+  return {
+    id: String(r._id), topic: r.topic, topicLabel: TOPIC_LABELS[r.topic], message: r.message, status: r.status,
+    reply: lastTeam ? { text: lastTeam.text, at: lastTeam.at } : null, messages,
+    canReply: !thread.userReplyBlock(r, now), createdAt: r.createdAt,
+  };
+};
 
 // Exempté de la modération des coordonnées (décision ISD) : la demande n'est lue que par l'équipe ISD.
 router.post("/", auth, async (req, res) => {
@@ -70,7 +79,7 @@ router.post("/", auth, async (req, res) => {
     }
     const user = await User.findById(req.user.id).select("role firstName").lean();
     if (!user) return res.status(401).json({ message: "Session expirée : reconnectez-vous." });
-    const doc = await SupportRequest.create({ user: req.user.id, role: user.role, ...input });
+    const doc = await SupportRequest.create({ user: req.user.id, role: user.role, ...input, waitingSince: new Date() });
 
     // Requêtes simultanées : chacune recompte APRÈS son enregistrement et s'annule si la limite est dépassée.
     // La dernière enregistrée voit toutes les autres : jamais plus de MAX_PER_HOUR demandes conservées.
@@ -91,11 +100,12 @@ router.post("/", auth, async (req, res) => {
   }
 });
 
-async function notifyAdmins(doc, authorId) {
+async function notifyAdmins(doc, authorId, followUp = false) {
   const admins = await User.find({ isAdmin: true }).select("_id").lean();
+  const title = followUp ? "Nouvelle réponse à une demande d'aide" : "Nouvelle demande d'aide";
   const notes = admins.filter((a) => String(a._id) !== String(authorId)).map((a) => ({
-    userId: a._id, type: "system_alert", title: "Nouvelle demande d'aide",
-    message: `Nouvelle demande d'aide : ${TOPIC_LABELS[doc.topic]}`, metadata: { support: String(doc._id), admin: true },
+    userId: a._id, type: "system_alert", title,
+    message: `${title} : ${TOPIC_LABELS[doc.topic]}`, metadata: { support: String(doc._id), admin: true },
   }));
   if (notes.length) await Notification.insertMany(notes, { ordered: false });
 }
@@ -103,10 +113,45 @@ async function notifyAdmins(doc, authorId) {
 router.get("/", auth, async (req, res) => {
   try {
     const list = await SupportRequest.find({ user: req.user.id }).sort({ createdAt: -1 }).limit(20).lean();
-    return res.json({ requests: list.map(serialize) });
+    return res.json({ requests: list.map((r) => serialize(r)) });
   } catch (err) {
     console.error("GET /support", err);
     return res.status(500).json({ message: "Impossible de charger vos demandes. Réessayez." });
+  }
+});
+
+// Réponse de la personne à l'équipe : la demande repasse « En attente ».
+// Exemptée de la modération des coordonnées, comme la demande : seule l'équipe ISD la lit.
+router.post("/:id/reply", auth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: "Demande introuvable" });
+    const text = cleanText(req.body?.message);
+    if (text.length < 2 || text.length > 1000) return res.status(400).json({ message: "Message de 2 à 1000 caractères", errors: { message: "2 à 1000 caractères" } });
+    const r = await SupportRequest.findOne({ _id: req.params.id, user: req.user.id }).lean();
+    if (!r) return res.status(404).json({ message: "Demande introuvable" });
+    const now = new Date();
+    const block = thread.userReplyBlock(r, now);
+    if (block) return res.status(409).json({ message: block });
+    const wait = supportLimiter.hit(req);
+    if (wait) {
+      res.set("Retry-After", String(wait));
+      return res.status(429).json({ message: supportLimiter.message });
+    }
+    // Atomique : toujours « answered » et aucun message ajouté entre-temps (double envoi → 409).
+    const n = (r.thread || []).length;
+    const updated = await SupportRequest.findOneAndUpdate(
+      { _id: r._id, user: req.user.id, status: "answered", [`thread.${n}`]: { $exists: false } },
+      { $set: { status: "open", waitingSince: now }, $push: { thread: { from: "user", text, at: now } } },
+      { new: true }
+    ).lean();
+    if (!updated) return res.status(409).json({ message: "Votre message a déjà été envoyé." });
+    res.json({ message: "Message envoyé. L'équipe ISD vous répond ici et dans vos notifications.", request: serialize(updated, now) });
+    notifyAdmins(updated, req.user.id, true).catch((e) => console.error("notification réponse d'aide", e.message));
+    return undefined;
+  } catch (err) {
+    console.error("POST /support/:id/reply", err);
+    if (res.headersSent) return undefined;
+    return res.status(500).json({ message: "Envoi impossible pour le moment. Réessayez." });
   }
 });
 

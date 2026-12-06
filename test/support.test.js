@@ -211,8 +211,11 @@ describe("Aide et contact", () => {
     assert.equal(filter.status, "open");
     assert.deepEqual(filter.user, { $ne: ADMIN });
     assert.equal(update.$set.status, "answered");
-    assert.equal(update.$set.reply.text, "Votre paiement est validé, merci !");
-    assert.equal(String(update.$set.reply.by), ADMIN);
+    assert.equal(update.$set.waitingSince, null);
+    assert.ok(update.$set.lastTeamAt instanceof Date);
+    assert.equal(update.$push.thread.from, "team");
+    assert.equal(update.$push.thread.text, "Votre paiement est validé, merci !");
+    assert.equal(String(update.$push.thread.by), ADMIN);
     assert.equal(opts.new, true);
     assert.equal(ok.body.request.topicLabel, "Paiement");
     assert.equal(String(notes[0].userId), FAMILY);
@@ -223,7 +226,7 @@ describe("Aide et contact", () => {
     assert.ok(!JSON.stringify(logs[0]).includes("validé"));
   });
 
-  test("réponse : sa propre demande → 403, déjà répondue → 409, rien de notifié ni journalisé", async () => {
+  test("réponse : sa propre demande → 403, déjà répondue ou close → 409, rien de notifié ni journalisé", async () => {
     mock.method(User, "findById", () => lean({ isAdmin: true }));
     mock.method(SupportRequest, "findOneAndUpdate", () => chain(null, {}));
     let existing = { _id: "64b0000000000000000000c1", user: ADMIN, status: "open" };
@@ -237,7 +240,11 @@ describe("Aide et contact", () => {
     existing = { _id: "64b0000000000000000000c1", user: FAMILY, status: "answered" };
     const twice = await request(app).post(url).set("Authorization", auth(ADMIN)).send({ text: "Deuxième réponse" });
     assert.equal(twice.status, 409);
-    assert.equal(twice.body.message, "Cette demande a déjà reçu une réponse.");
+    assert.match(twice.body.message, /vient de répondre/);
+    existing = { _id: "64b0000000000000000000c1", user: FAMILY, status: "closed" };
+    const closed = await request(app).post(url).set("Authorization", auth(ADMIN)).send({ text: "Troisième réponse" });
+    assert.equal(closed.status, 409);
+    assert.match(closed.body.message, /terminé/);
     assert.equal(notes.mock.callCount(), 0);
     assert.equal(logs.mock.callCount(), 0);
   });
@@ -245,7 +252,7 @@ describe("Aide et contact", () => {
   test("réponse : \\r\\n normalisés, lignes vides multiples réduites", async () => {
     mock.method(User, "findById", () => lean({ isAdmin: true }));
     let text;
-    mock.method(SupportRequest, "findOneAndUpdate", (f, u) => { text = u.$set.reply.text; return chain({ _id: "64b0000000000000000000c1", user: FAMILY, topic: "other", status: "answered", reply: u.$set.reply }, {}); });
+    mock.method(SupportRequest, "findOneAndUpdate", (f, u) => { text = u.$push.thread.text; return chain({ _id: "64b0000000000000000000c1", user: FAMILY, topic: "other", status: "answered", thread: [u.$push.thread] }, {}); });
     mock.method(Notification, "create", async (n) => n);
     mock.method(AdminLog, "create", async (l) => l);
     const res = await request(app).post("/api/admin/support/64b0000000000000000000c1/reply").set("Authorization", auth(ADMIN))

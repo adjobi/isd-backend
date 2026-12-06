@@ -18,6 +18,9 @@ const assistant = require("../services/assistant");
 const { stageOf } = require("../services/applications");
 const { requireRight } = require("../middleware/admin");
 const { partiesOf } = require("./adminMissionRoutes");
+const matching = require("../services/matching");
+const Notification = require("../models/Notification");
+const UserActivity = require("../models/UserActivity");
 const { pageOf, paged, cut } = require("../utils/paging");
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -26,6 +29,7 @@ const UNANSWERED_DAYS = 3;
 const STALLED_DAYS = 5;
 const STALLED_MAX_DAYS = 60;
 const REMIND_GAP_MS = 72 * 3600 * 1000; // une relance de l'équipe par personne et par offre
+const TEAM_INVITES_PER_DAY = 3; // invitations de l'équipe reçues par un même prestataire sur 24 h
 const VIEWS = ["nocandidate", "unanswered", "stalled"];
 const ago = (now, days) => new Date(now.getTime() - days * DAY_MS);
 const daysSince = (now, d) => (d ? Math.floor((now - new Date(d)) / DAY_MS) : null);
@@ -145,6 +149,7 @@ router.get("/", async (req, res) => {
       return {
         ...offerInfo(o, now), family: party(o.family),
         invited: (o.invitations || []).length,
+        invitedByTeam: (o.invitations || []).filter((i) => i.by === "team").length,
         waiting: view === "unanswered" ? { count: apps.length, oldestDays: daysSince(now, oldest), providers: apps.slice(0, 3).map((a) => party(a.provider)) } : null,
         reminded: { family: at }, canRemind: { family: remindable(at, now) },
       };
@@ -229,6 +234,88 @@ router.post("/:offerId/remind", requireRight("followUp"), async (req, res) => {
       console.error("journal admin offer_reminded", err.message);
     }
     return res.json({ message: to === "family" ? "Relance envoyée à la famille." : "Relance envoyée au prestataire.", remindedAt: now });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+// ================================
+// PROPOSER DES PRESTATAIRES (lecture : toute l'équipe ; invitation : Administrateur, Modération)
+// ================================
+// Offre ouverte et publique (pas une proposition directe à un prestataire).
+async function invitableOffer(req, res, lean = true) {
+  if (!mongoose.isValidObjectId(req.params.offerId)) { res.status(404).json({ message: "Offre introuvable" }); return null; }
+  const q = Offer.findById(req.params.offerId);
+  const offer = lean ? await q.lean() : await q;
+  if (!offer) { res.status(404).json({ message: "Offre introuvable" }); return null; }
+  if (offer.status !== "open" || offer.targetProvider) { res.status(409).json({ message: "Cette offre n'est plus ouverte aux candidatures." }); return null; }
+  return offer;
+}
+// Prestataires invités par l'équipe sur les dernières 24 h → nombre d'invitations.
+async function teamInvitesToday(providerIds, now) {
+  if (!providerIds.length) return new Map();
+  const logs = await AdminLog.find({ action: "offer_invited", "details.providerId": { $in: providerIds.map(String) }, createdAt: { $gt: new Date(now - DAY_MS) } })
+    .select("details").lean();
+  const m = new Map();
+  for (const l of logs || []) m.set(String(l.details?.providerId), (m.get(String(l.details?.providerId)) || 0) + 1);
+  return m;
+}
+const invitesLeft = (offer) => Math.max(0, matching.INVITES_MAX - (offer.invitations || []).length);
+
+router.get("/:offerId/suggestions", async (req, res) => {
+  try {
+    const offer = await invitableOffer(req, res);
+    if (!offer) return undefined;
+    const now = new Date();
+    const list = await matching.teamSuggestions(offer);
+    const ids = list.map((p) => p._id);
+    const [activity, today] = await Promise.all([
+      ids.length ? UserActivity.aggregate([{ $match: { user: { $in: ids } } }, { $group: { _id: "$user", day: { $max: "$day" } } }]) : [],
+      teamInvitesToday(ids, now),
+    ]);
+    const lastDay = new Map((activity || []).map((a) => [String(a._id), a.day]));
+    const left = invitesLeft(offer);
+    const providers = list.map((p) => {
+      const capped = (today.get(String(p._id)) || 0) >= TEAM_INVITES_PER_DAY;
+      return { ...p, lastActiveDay: lastDay.get(String(p._id)) || null, dailyCapReached: capped, canInvite: !p.invitedBy && left > 0 && !capped };
+    });
+    return res.json({ offer: offerInfo(offer, now), providers, invitesLeft: left, max: matching.INVITES_MAX });
+  } catch (err) {
+    return serverError(res, err);
+  }
+});
+
+router.post("/:offerId/invite/:providerId", requireRight("followUp"), async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.providerId)) return res.status(404).json({ message: "Prestataire introuvable" });
+    const offer = await invitableOffer(req, res, false);
+    if (!offer) return undefined;
+    const now = new Date();
+    const providerId = req.params.providerId;
+    if (((await teamInvitesToday([providerId], now)).get(String(providerId)) || 0) >= TEAM_INVITES_PER_DAY) {
+      return res.status(429).json({ message: `Ce prestataire a déjà reçu ${TEAM_INVITES_PER_DAY} invitations de l'équipe en 24 h. Réessayez demain.` });
+    }
+    const refused = await matching.invite(offer, providerId, now, { by: "team", adminId: req.user.id });
+    if (refused) return res.status(refused.status).json({ message: refused.message });
+    try {
+      await AdminLog.create({ admin: req.user.id, action: "offer_invited", ip: req.ip || "", details: { offerId: String(offer._id), providerId: String(providerId) } });
+    } catch (err) {
+      console.error("journal admin offer_invited", err.message);
+    }
+    // La famille est prévenue une fois par 24 h et par offre (texte fixe, aucun nom de prestataire).
+    try {
+      const already = await Notification.exists({ userId: offer.family, "metadata.kind": "offer_team_invites", "metadata.offerId": String(offer._id), createdAt: { $gt: new Date(now - DAY_MS) } });
+      if (!already) {
+        await Notification.create({
+          userId: offer.family, type: "system_alert", title: "L'équipe ISD vous aide",
+          message: "L'équipe ISD a invité des prestataires à postuler à votre offre. Vous serez prévenu·e dès qu'une candidature arrive.",
+          metadata: { offerId: String(offer._id), kind: "offer_team_invites" },
+        });
+      }
+    } catch (err) {
+      console.error("notification famille (invitations de l'équipe)", err.message);
+    }
+    return res.status(201).json({ message: "Invitation envoyée au prestataire.", invitesLeft: invitesLeft(offer) });
   } catch (err) {
     return serverError(res, err);
   }

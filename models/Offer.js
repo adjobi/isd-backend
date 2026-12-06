@@ -67,6 +67,9 @@ const offerSchema = new mongoose.Schema(
         _id: false,
         provider: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
         at: { type: Date, default: Date.now },
+        // Qui a invité : la famille (suggestions) ou l'équipe ISD (Espace ISD). Absent = famille.
+        by: { type: String, enum: ["family", "team"], default: "family" },
+        byUser: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
       },
     ],
     // Candidatures reçues : étapes (services/applications.js), accord sur la mission,

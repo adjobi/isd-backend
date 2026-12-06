@@ -97,6 +97,7 @@ function serializeForProvider(offer, userId) {
   const mine = (o.applications || []).find((a) => idOf(a.provider) === userId);
   const { applications, acceptedProvider, invitations, ...rest } = o;
   const isMine = idOf(acceptedProvider) === userId;
+  const myInvite = (invitations || []).find((i) => idOf(i.provider) === userId);
   return {
     ...rest,
     // Textes publics masqués aussi à l'affichage (sécurité : anciennes données)
@@ -110,7 +111,9 @@ function serializeForProvider(offer, userId) {
     applicantsCount: (applications || []).length,
     myApplication: mine ? apps.serializeApplication(mine) : null,
     // Seulement « vous êtes invité » : jamais la liste des autres invités.
-    invitedMe: (invitations || []).some((i) => idOf(i.provider) === userId),
+    invitedMe: !!myInvite,
+    // Qui m'a invité : « team » (équipe ISD) ou « family » (anciennes invitations : la famille).
+    invitedMeBy: myInvite ? myInvite.by || "family" : null,
   };
 }
 

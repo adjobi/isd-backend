@@ -1,7 +1,7 @@
 // Volet « commercial » de l'assistante ISD : rapprocher offres et prestataires.
 // - announce : à la publication d'une offre publique, les prestataires qui correspondent sont prévenus.
 // - suggestions : profils proposés à la famille pour son offre (bouton « Inviter à postuler »).
-// - invite : la famille invite un prestataire suggéré à postuler.
+// - invite : la famille (ou l'équipe ISD, opts.by = "team") invite un prestataire suggéré à postuler.
 // Aucune IA, aucune donnée de la famille transmise : la notification ne contient ni nom, ni
 // description, seulement le type de mission et la ville (celle du prestataire).
 const User = require("../models/User");
@@ -94,30 +94,48 @@ async function announce(offer, now = new Date()) {
 // Suggestions pour la famille : profils publics (nom réduit à l'initiale), avec « déjà invité ».
 async function suggestions(offer) {
   const ranked = (await candidates(offer)).slice(0, SUGGESTIONS);
-  const invited = new Set((offer.invitations || []).map((i) => idOf(i.provider)));
-  return maskNames(ranked).map((p) => ({ ...p, invited: invited.has(idOf(p._id)) }));
+  const invited = new Map((offer.invitations || []).map((i) => [idOf(i.provider), i.by || "family"]));
+  return maskNames(ranked).map((p) => ({ ...p, invited: invited.has(idOf(p._id)), invitedBy: invited.get(idOf(p._id)) || null }));
+}
+
+// Pour l'équipe ISD : les TEAM_SUGGESTIONS meilleurs profils (nom complet, sans coordonnées ni photo).
+const TEAM_SUGGESTIONS = 10;
+const TEAM_FIELDS = "firstName lastName role commune city isVerified rating subjects photo photoStatus createdAt";
+async function teamSuggestions(offer) {
+  const ranked = (await candidates(offer, TEAM_FIELDS)).slice(0, TEAM_SUGGESTIONS);
+  const invited = new Map((offer.invitations || []).map((i) => [idOf(i.provider), i.by || "family"]));
+  return ranked.map((p) => ({
+    _id: p._id, name: `${p.firstName || ""} ${p.lastName || ""}`.trim() || "Sans nom", role: p.role,
+    commune: p.commune || "", city: p.city || "", isVerified: !!p.isVerified, rating: Number(p.rating) || 0,
+    hasPhoto: !!p.photo && p.photoStatus === "ok", subjects: p.subjects || [],
+    invitedBy: invited.get(idOf(p._id)) || null,
+  }));
 }
 
 // Invitation à postuler : contrôles puis notification. Renvoie { status, message } en cas de refus.
-async function invite(offer, providerId, now = new Date()) {
+async function invite(offer, providerId, now = new Date(), { by = "family", adminId = null } = {}) {
   if (offer.status !== "open") return { status: 409, message: "Cette offre est fermée." };
   if (offer.targetProvider) return { status: 409, message: "Cette proposition est déjà adressée à un prestataire." };
   const invitations = offer.invitations || [];
   if (invitations.some((i) => idOf(i.provider) === String(providerId))) return { status: 409, message: "Ce prestataire est déjà invité." };
-  if (invitations.length >= INVITES_MAX) return { status: 409, message: `Vous avez déjà invité ${INVITES_MAX} prestataires pour cette offre.` };
+  if (invitations.length >= INVITES_MAX) return { status: 409, message: `${INVITES_MAX} prestataires ont déjà été invités pour cette offre.` };
   if ((offer.applications || []).some((a) => idOf(a.provider) === String(providerId))) return { status: 409, message: "Ce prestataire a déjà postulé." };
   // Mêmes critères que les suggestions : on n'invite qu'un profil qui correspond à l'offre.
   const match = await User.findOne({ ...matchFilter(offer), _id: providerId }).select("_id").lean();
   if (!match) return { status: 404, message: "Ce prestataire n'est pas disponible pour cette offre." };
-  offer.invitations = [...invitations, { provider: providerId, at: now }];
+  const team = by === "team";
+  offer.invitations = [...invitations, team ? { provider: providerId, at: now, by: "team", byUser: adminId } : { provider: providerId, at: now }];
   await offer.save();
+  const what = `${SERVICE[offer.serviceType] || "mission"} à ${String(offer.city).trim()}`;
   await Notification.create({
     userId: providerId, type: "booking_request",
-    title: "Une famille vous invite à postuler",
-    message: `Votre profil correspond à une offre de ${SERVICE[offer.serviceType] || "mission"} à ${String(offer.city).trim()}. Consultez-la et postulez si elle vous convient.`,
-    metadata: { offerId: idOf(offer._id), kind: "offer_invite" },
+    title: team ? "L'équipe ISD vous propose une offre" : "Une famille vous invite à postuler",
+    message: team
+      ? `L'équipe ISD vous propose une offre de ${what} qui correspond à votre profil. Consultez-la et postulez si elle vous convient.`
+      : `Votre profil correspond à une offre de ${what}. Consultez-la et postulez si elle vous convient.`,
+    metadata: { offerId: idOf(offer._id), kind: "offer_invite", ...(team ? { by: "team" } : {}) },
   });
   return null;
 }
 
-module.exports = { announce, suggestions, invite, matchFilter, score, rank, ANNOUNCE_MAX, ANNOUNCE_PER_DAY, SUGGESTIONS, INVITES_MAX };
+module.exports = { announce, suggestions, teamSuggestions, invite, TEAM_SUGGESTIONS, matchFilter, score, rank, ANNOUNCE_MAX, ANNOUNCE_PER_DAY, SUGGESTIONS, INVITES_MAX };

@@ -68,6 +68,8 @@ const offersFollowUp = require("./adminOfferRoutes");
 router.use("/offers", offersFollowUp);
 // Rappels des notes internes (routes/adminNoteRoutes.js).
 router.use("/notes", require("./adminNoteRoutes"));
+// Export comptable mensuel (routes/adminExportRoutes.js).
+router.use("/exports", require("./adminExportRoutes"));
 const teamNotes = require("../services/teamNotes");
 
 // ================================

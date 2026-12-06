@@ -33,7 +33,7 @@ const parties = () => mock.method(User, "find", () => q([
 const contract = (extra = {}) => ({
   _id: C1, offerId: "64b0000000000000000000b1", invoiceId: "64b0000000000000000000f1", family: FAMILY_ID, provider: NANNY_ID,
   terms: { serviceType: "nanny", agreedPrice: 68000, unit: "month", startDate: "2026-11-09", reference: "ISD-TRU28J" },
-  acceptedAt: { family: new Date(), provider: new Date() }, endedAt: null, termination: null, createdAt: new Date(Date.now() - 10 * DAY), ...extra,
+  acceptedAt: { family: new Date(), provider: new Date() }, endedAt: null, termination: null, createdAt: new Date(Date.now() - 10 * DAY - 60000), ...extra,
 });
 const counts = () => mock.method(Contract, "countDocuments", async () => 1);
 

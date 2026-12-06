@@ -82,6 +82,8 @@ const guaranteesFollowUp = require("./adminGuaranteeRoutes");
 router.use("/guarantees", guaranteesFollowUp);
 // Activité de l'équipe, Administrateur seulement (routes/adminTeamRoutes.js).
 router.use("/team-activity", require("./adminTeamRoutes"));
+// Vérifier un téléphone ou un email dans la liste d'interdiction (routes/adminBlocklistRoutes.js).
+router.use("/blocklist", require("./adminBlocklistRoutes"));
 const teamNotes = require("../services/teamNotes");
 
 // ================================

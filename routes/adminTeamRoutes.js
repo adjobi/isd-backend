@@ -24,7 +24,7 @@ const CATEGORIES = {
     "user_banned", "user_unbanned", "restriction_lifted"],
   followUp: ["offer_reminded", "provider_nudged", "family_nudged", "offer_invited", "guarantee_notified"],
   notes: ["note_added", "note_reminder_done"],
-  sensitive: ["identity_viewed", "contract_viewed", "payment_proof_viewed", "payment_receipt_viewed", "user_viewed"],
+  sensitive: ["identity_viewed", "contract_viewed", "payment_proof_viewed", "payment_receipt_viewed", "user_viewed", "blocklist_checked"],
 };
 const CATEGORY_OF = Object.fromEntries(Object.entries(CATEGORIES).flatMap(([k, list]) => list.map((a) => [a, k])));
 const emptyCounts = () => Object.fromEntries(Object.keys(CATEGORIES).map((k) => [k, 0]));

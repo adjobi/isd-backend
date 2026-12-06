@@ -68,6 +68,19 @@ const invoiceSchema = new mongoose.Schema(
       lastBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     },
 
+    // Geste commercial de l'équipe ISD (Espace ISD) : mise en relation offerte (montant ramené à 0,
+    // montant d'origine gardé ici) ou facture annulée. Motif réservé à l'équipe. Facultatif.
+    gesture: {
+      type: new mongoose.Schema({
+        kind: { type: String, enum: ["offered", "cancelled"], required: true },
+        reason: { type: String, maxlength: 300, required: true },
+        by: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+        at: { type: Date, required: true },
+        originalAmount: { type: Number, default: 0 },
+      }, { _id: false }),
+      default: undefined,
+    },
+
     // Garantie de remplacement
     guaranteeUntil: { type: Date, default: null },
     guaranteeUsedAt: { type: Date, default: null },

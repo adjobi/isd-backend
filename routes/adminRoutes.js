@@ -172,9 +172,12 @@ router.get("/payments", async (req, res) => {
         User.findById(inv.provider).select("firstName lastName phone role").lean(),
         Offer.findById(inv.offerId).select("description serviceType city").lean(),
       ]);
+      const gestureBy = inv.gesture?.by ? await User.findById(inv.gesture.by).select("firstName lastName").lean() : null;
       const reminders = { count: inv.reminders?.count || 0, lastAt: inv.reminders?.lastAt || null };
       return {
-        ...inv, autoValidated: !!inv.autoValidated, overpaidBy: inv.overpaidBy || 0, family, provider, offer, selfInvolved: selfInvolved(inv, req.user.id),
+        ...inv, gesture: inv.gesture ? { ...inv.gesture, byName: gestureBy ? `${gestureBy.firstName || ""} ${gestureBy.lastName || ""}`.trim() : null } : null,
+        canGesture: UNPAID.includes(inv.status) && inv.gateway?.status !== "PENDING" && !selfInvolved(inv, req.user.id),
+        autoValidated: !!inv.autoValidated, overpaidBy: inv.overpaidBy || 0, family, provider, offer, selfInvolved: selfInvolved(inv, req.user.id),
         reminders, ageDays: Math.floor((now - new Date(inv.createdAt).getTime()) / DAY_MS),
         canRemind: UNPAID.includes(inv.status) && (!reminders.lastAt || now - new Date(reminders.lastAt).getTime() >= REMIND_GAP_MS),
       };
@@ -275,6 +278,92 @@ router.post("/payments/:invoiceId/reject", requireRight("payments"), async (req,
     return res.json({ message: "Déclaration refusée", status: "rejected" });
   } catch (err) {
     if (err?.name === "VersionError") return res.status(409).json({ message: "La facture vient d'être modifiée. Rechargez." });
+    return serverError(res, err);
+  }
+});
+
+// ================================
+// GESTE COMMERCIAL : offrir la mise en relation ou annuler une facture encore à payer
+// ================================
+// Motif réservé à l'équipe (journal, facture) : jamais envoyé aux utilisateurs.
+const GESTURE_MIN = 10;
+const GESTURE_MAX = 300;
+function readGesture(req, res) {
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.replace(/\s+/g, " ").trim() : "";
+  if (reason.length < GESTURE_MIN || reason.length > GESTURE_MAX) {
+    const message = `Indiquez le motif (${GESTURE_MIN} à ${GESTURE_MAX} caractères).`;
+    res.status(400).json({ message, errors: { reason: message } });
+    return null;
+  }
+  return reason;
+}
+// Facture qui peut recevoir un geste : à payer ou déclaration refusée, sans paiement en ligne en cours.
+async function gestureTarget(req, res) {
+  if (!mongoose.isValidObjectId(req.params.invoiceId)) { res.status(404).json({ message: "Facture introuvable" }); return null; }
+  const invoice = await Invoice.findById(req.params.invoiceId);
+  if (!invoice) { res.status(404).json({ message: "Facture introuvable" }); return null; }
+  if (selfInvolved(invoice, req.user.id)) { res.status(403).json({ message: "Vous ne pouvez pas traiter une facture qui vous concerne." }); return null; }
+  if (invoice.status === "submitted") { res.status(409).json({ message: "Un paiement a été déclaré : confirmez-le ou refusez-le d'abord." }); return null; }
+  if (!UNPAID.includes(invoice.status)) { res.status(409).json({ message: "Cette facture n'est plus à payer." }); return null; }
+  if (invoice.gateway?.status === "PENDING") { res.status(409).json({ message: "Un paiement en ligne est en cours sur cette facture. Réessayez plus tard." }); return null; }
+  return invoice;
+}
+const gestureGate = (invoice) => ({ _id: invoice._id, status: { $in: UNPAID }, "gateway.status": { $ne: "PENDING" } });
+
+router.post("/payments/:invoiceId/offer", requireRight("payments"), async (req, res) => {
+  try {
+    const reason = readGesture(req, res);
+    if (!reason) return undefined;
+    const invoice = await gestureTarget(req, res);
+    if (!invoice) return undefined;
+    const now = new Date();
+    const gesture = { kind: "offered", reason, by: req.user.id, at: now, originalAmount: invoice.amount };
+    // Bascule atomique : une déclaration ou un paiement simultané l'emporte.
+    const gate = await Invoice.findOneAndUpdate(gestureGate(invoice), {
+      $set: { status: "paid", method: "waived", amount: 0, paidAt: now, verifiedBy: req.user.id, verifiedAt: now, rejectReason: null, gesture },
+    }, { new: true }).lean();
+    if (!gate) return res.status(409).json({ message: "La facture vient d'être traitée ou modifiée. Rechargez." });
+    invoice.amount = 0;
+    invoice.gesture = gesture;
+    await payment.markPaid(invoice, { method: "waived", by: req.user.id, io: req.app.get("io"), offered: true });
+    await audit(req, "invoice_offered", { reference: invoice.reference, amount: gesture.originalAmount, reason }, invoice._id);
+    return res.json({ message: "Mise en relation offerte : les coordonnées sont disponibles.", status: "paid" });
+  } catch (err) {
+    if (err?.name === "VersionError") return res.status(409).json({ message: "La facture vient d'être modifiée. Rechargez." });
+    return serverError(res, err);
+  }
+});
+
+router.post("/payments/:invoiceId/cancel", requireRight("payments"), async (req, res) => {
+  try {
+    const reason = readGesture(req, res);
+    if (!reason) return undefined;
+    const invoice = await gestureTarget(req, res);
+    if (!invoice) return undefined;
+    const now = new Date();
+    const gesture = { kind: "cancelled", reason, by: req.user.id, at: now, originalAmount: invoice.amount };
+    const gate = await Invoice.findOneAndUpdate(gestureGate(invoice), { $set: { status: "cancelled", gesture } }, { new: true }).lean();
+    if (!gate) return res.status(409).json({ message: "La facture vient d'être traitée ou modifiée. Rechargez." });
+    const io = req.app.get("io");
+    let sessionId = null;
+    try {
+      const session = await payment.agreementSession(invoice);
+      if (session) {
+        sessionId = session._id;
+        await chat.closeSession(io, session, {
+          reason: "invoice_cancelled", by: "system",
+          text: "L'équipe ISD a annulé cette mise en relation. Pour toute question, écrivez-nous depuis la rubrique Aide.",
+        });
+      }
+    } catch (err) {
+      console.error("annulation facture (chat)", err.message);
+    }
+    for (const userId of [invoice.family, invoice.provider]) {
+      await chat.notify(userId, "Mise en relation annulée", "L'équipe ISD a annulé cette mise en relation et sa facture. Pour toute question, écrivez-nous depuis la rubrique Aide.", invoice.offerId, sessionId, "booking_cancelled");
+    }
+    await audit(req, "invoice_cancelled", { reference: invoice.reference, amount: invoice.amount, reason }, invoice._id);
+    return res.json({ message: "Facture annulée et discussion fermée.", status: "cancelled" });
+  } catch (err) {
     return serverError(res, err);
   }
 });

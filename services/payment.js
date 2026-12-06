@@ -141,7 +141,8 @@ async function ensureContract(invoice, offerDoc) {
 }
 
 // Facture réglée : coordonnées débloquées, récapitulatif créé, chat et parties prévenus. Idempotent.
-async function markPaid(invoice, { method, by = null, io = null } = {}) {
+// offered : mise en relation offerte par l'équipe (geste commercial) : message adapté.
+async function markPaid(invoice, { method, by = null, io = null, offered = false } = {}) {
   if (invoice.status === "paid") return invoice;
   const pricing = await getPricing();
   const now = new Date();
@@ -173,7 +174,9 @@ async function markPaid(invoice, { method, by = null, io = null } = {}) {
     if (session.status !== "closed") session.status = "paid";
     await session.save();
     const msg = await chat.systemMessage(session,
-      method === "waived"
+      offered
+        ? "✅ Mise en relation offerte par l'équipe ISD. Les coordonnées sont disponibles dans « Mission ». Confirmez-y ensemble vos engagements et la durée du préavis. Bonne collaboration !"
+        : method === "waived"
         ? "✅ Mise en relation offerte au titre de la garantie de remplacement. Les coordonnées sont disponibles dans « Mission ». Confirmez-y ensemble vos engagements et la durée du préavis."
         : "✅ Facture ISD réglée, merci ! Les coordonnées sont maintenant disponibles dans « Mission ».\n\nDernière étape : confirmez-y chacun le récapitulatif de vos engagements, avec la durée de préavis que vous convenez ensemble. Bonne collaboration !",
       { meta: { kind: "paid" } });

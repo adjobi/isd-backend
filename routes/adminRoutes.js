@@ -88,6 +88,8 @@ router.use("/team-activity", require("./adminTeamRoutes"));
 router.use("/blocklist", require("./adminBlocklistRoutes"));
 // Suppressions de compte demandées par leurs titulaires (routes/adminDeletionRoutes.js).
 router.use("/deletions", deletionsFollowUp);
+// Discussion d'une mission en litige, lecture encadrée (routes/adminDisputeChatRoutes.js).
+router.use("/dispute-chats", require("./adminDisputeChatRoutes"));
 const teamNotes = require("../services/teamNotes");
 
 // ================================

@@ -70,10 +70,10 @@ router.get("/me", authMiddleware, async (req, res) => {
 router.put("/availability", authMiddleware, async (req, res) => {
   try {
     const { availability } = req.body;
-    if (!["available", "busy", "away"].includes(availability)) {
+    if (!["available", "busy", "away", "holiday"].includes(availability)) {
       return res.status(400).json({ message: "Statut invalide" });
     }
-    await User.findByIdAndUpdate(req.user.id, { availability });
+    await User.findByIdAndUpdate(req.user.id, { availability, availabilityUpdatedAt: new Date(), availabilityRemindedAt: null });
     return res.json({ message: "Disponibilité mise à jour" });
   } catch (err) {
     return res.status(500).json({ message: err.message });
@@ -87,6 +87,8 @@ router.put("/availability", authMiddleware, async (req, res) => {
 router.put("/profile", authMiddleware, restricted, profileLimiter, async (req, res) => {
   try {
     const { updates, errors, contact } = validateProfile(req.body, req.user.role);
+    // Statut choisi ou confirmé (même inchangé) : date à jour, relance « statut à vérifier » remise à zéro.
+    if (updates.availability) { updates.availabilityUpdatedAt = new Date(); updates.availabilityRemindedAt = null; }
     let code;
     const current = await User.findById(req.user.id)
       .select(`firstName lastName isVerified phone photo role pricingType pricingAmount ${PUBLIC_PROFILE_FIELDS.join(" ")} +trustContacts`).lean();

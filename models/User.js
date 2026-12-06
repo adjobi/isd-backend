@@ -83,6 +83,11 @@ const userSchema = new mongoose.Schema(
     // MARKETPLACE STATUS
     // ======================
     availability: { type: String, enum: ["available", "busy", "away", "holiday"], default: "available" },
+    // Dernier choix (ou confirmation) du statut, dernière relance « statut à vérifier »
+    // (services/availabilityCheck.js) ; dernière activité dans l'app (une écriture par jour).
+    availabilityUpdatedAt: { type: Date, default: null },
+    availabilityRemindedAt: { type: Date, default: null },
+    lastActiveAt: { type: Date, default: null },
     rating: { type: Number, default: 0 },               // moyenne des avis publiés des familles
     reviewCount: { type: Number, default: 0 },
     isVerified: { type: Boolean, default: false },       // identité vérifiée par l'équipe ISD (routes/identityRoutes.js)

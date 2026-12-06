@@ -61,6 +61,8 @@ describe("PUT /api/auth/profile", () => {
     assert.equal(s.pricingAmount, 65000);
     assert.ok(s.photo.startsWith("data:image/jpeg;base64,"));
     assert.equal(seen.opts.runValidators, true);
+    assert.ok(s.availabilityUpdatedAt instanceof Date, "statut choisi : date à jour");
+    assert.equal(s.availabilityRemindedAt, null, "relance « statut à vérifier » remise à zéro");
     assert.equal(res.body.user.password, undefined);
   });
 

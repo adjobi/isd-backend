@@ -35,6 +35,16 @@ describe("Connexion : message unique", () => {
     assert.equal((await login({ email: "a@isd.ci", password: "Faux1234", role: "family" })).status, 401);
     assert.equal((await login({ email: "a@isd.ci", password: "Demo1234", role: "family" })).status, 403);
   });
+
+  test("connexion d'un prestataire : statut de disponibilité et sa date (« Mis à jour il y a… »)", async () => {
+    const at = new Date("2026-10-07T09:00:00Z");
+    mock.method(User, "findOne", async () => user({ role: "nanny", availability: "busy", availabilityUpdatedAt: at }));
+    mock.method(User, "updateOne", async () => ({}));
+    mock.method(User, "findByIdAndUpdate", async () => ({}));
+    const r = await login({ email: "a@isd.ci", password: "Demo1234", role: "nanny" });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual([r.body.user.availability, r.body.user.availabilityUpdatedAt], ["busy", at.toISOString()]);
+  });
 });
 
 describe("Compte dédié à l'équipe ISD", () => {

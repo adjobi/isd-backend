@@ -412,6 +412,12 @@ async function tick(io, now = new Date(), { force = false } = {}) {
         } catch (err) {
           console.error("suppressions de compte :", err?.name || "erreur", err?.code || "");
         }
+        // Statuts de disponibilité périmés : relance (au plus tous les 14 jours par prestataire).
+        try {
+          stats.availability = await require("../availabilityCheck").runDue(now);
+        } catch (err) {
+          console.error("statuts de disponibilité :", err?.name || "erreur", err?.code || "");
+        }
       }
       lastPurge = now.getTime();
     }

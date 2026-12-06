@@ -17,6 +17,7 @@ const INVITES_MAX = 10; // invitations par offre
 const CANDIDATES = 200; // profils lus avant classement
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+const { INACTIVE_DAYS } = require("./availabilityCheck");
 const idOf = (v) => (v && v._id ? v._id : v)?.toString();
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const norm = (s) => String(s || "").normalize("NFD").replace(/\p{Mn}/gu, "").toLowerCase().trim();
@@ -25,7 +26,7 @@ const DURATION = { short: "mission courte", long: "longue durée" };
 
 // Prestataires qui peuvent répondre à l'offre : bon métier, même ville, disponibles, compte en règle,
 // une matière commune pour un répétiteur ; ni la famille, ni les candidats déjà présents.
-function matchFilter(offer, also = []) {
+function matchFilter(offer, also = [], now = new Date()) {
   const exclude = [idOf(offer.family), ...(offer.applications || []).map((a) => idOf(a.provider)), ...also].filter(Boolean);
   const filter = {
     role: offer.serviceType,
@@ -34,6 +35,9 @@ function matchFilter(offer, also = []) {
     deletion: null, // suppression programmée : compte désactivé
     deletedAt: null,
     availability: "available",
+    // Inactif depuis INACTIVE_DAYS jours : plus proposé (statut inchangé) ; activité inconnue (comptes
+    // antérieurs au suivi) : toujours proposé.
+    $or: [{ lastActiveAt: null }, { lastActiveAt: { $gte: new Date(now.getTime() - INACTIVE_DAYS * 24 * 3600 * 1000) } }],
     city: { $regex: `^\\s*${escapeRegex(String(offer.city || "").trim())}\\s*$`, $options: "i" },
     _id: { $nin: exclude },
   };

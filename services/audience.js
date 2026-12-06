@@ -1,7 +1,9 @@
 // Mesure d'audience anonyme (pages vues du site et de l'app) et activité quotidienne des comptes.
 const crypto = require("crypto");
+const mongoose = require("mongoose");
 const Visit = require("../models/Visit");
 const UserActivity = require("../models/UserActivity");
+const User = require("../models/User");
 
 const dayOf = (d = new Date()) => d.toISOString().slice(0, 10); // Abidjan = UTC+0
 
@@ -66,6 +68,9 @@ function touchUser(token) {
     { $setOnInsert: { user: token.id, day, role: token.role, at: now } },
     { upsert: true }
   ).catch(() => seen.delete(key)); // base indisponible : on réessaiera à la prochaine requête
+  // Dernière activité sur le compte (statuts périmés, services/availabilityCheck.js).
+  // Écriture directe sur la collection : hors des hooks et des méthodes du modèle (tests compris).
+  Promise.resolve().then(() => User.collection.updateOne({ _id: new mongoose.Types.ObjectId(String(token.id)) }, { $max: { lastActiveAt: now } })).catch(() => {});
 }
 
 module.exports = { recordVisit, touchUser, sourceOf, cleanPath, dayOf, BOT };

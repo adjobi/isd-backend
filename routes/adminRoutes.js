@@ -90,6 +90,9 @@ router.use("/blocklist", require("./adminBlocklistRoutes"));
 router.use("/deletions", deletionsFollowUp);
 // Discussion d'une mission en litige, lecture encadrée (routes/adminDisputeChatRoutes.js).
 router.use("/dispute-chats", require("./adminDisputeChatRoutes"));
+// Statuts de disponibilité à vérifier (routes/adminAvailabilityRoutes.js).
+const availabilityFollowUp = require("./adminAvailabilityRoutes");
+router.use("/availability", availabilityFollowUp);
 const teamNotes = require("../services/teamNotes");
 
 // ================================
@@ -102,7 +105,7 @@ router.get("/today", async (req, res) => {
     const { STATE_FILTERS } = require("./adminPaymentRoutes");
     const ReceivedPayment = require("../models/ReceivedPayment");
     const count = (Model, filter) => Model.countDocuments(filter);
-    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate, families, guarantees, deletions] = await Promise.all([
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate, families, guarantees, deletions, availability] = await Promise.all([
       count(Invoice, { status: "submitted" }),
       count(Invoice, { status: { $in: UNPAID } }),
       count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
@@ -121,8 +124,9 @@ router.get("/today", async (req, res) => {
       familiesFollowUp.todayCounts(now),
       guaranteesFollowUp.todayCounts(now),
       deletionsFollowUp.todayCounts(),
+      availabilityFollowUp.todayCounts(now),
     ]);
-    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate, ...families, ...guarantees, ...deletions });
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate, ...families, ...guarantees, ...deletions, ...availability });
   } catch (err) {
     return serverError(res, err);
   }

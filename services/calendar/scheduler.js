@@ -406,6 +406,12 @@ async function tick(io, now = new Date(), { force = false } = {}) {
         } catch (err) {
           console.error("purge des captures de paiement :", err?.name || "erreur", err?.code || "");
         }
+        // Suppressions de compte : rappel 2 jours avant, puis anonymisation à l'échéance.
+        try {
+          stats.deletions = await require("../accountDeletion").runDue(now, { io });
+        } catch (err) {
+          console.error("suppressions de compte :", err?.name || "erreur", err?.code || "");
+        }
       }
       lastPurge = now.getTime();
     }

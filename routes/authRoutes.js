@@ -24,7 +24,8 @@ const PHOTO_REASONS = { phone: "numéro", email: "email", handle: "@compte", lin
 function selfView(user) {
   const { bannedAt, fraudLog, contactStrikes, password, photoPrevious, identityHashes, trustContacts,
     trustContactsConsentAt, trustContactsConsentVersion, trustContactsUpdatedAt, ...rest } = user;
-  const out = { ...rest, id: user._id, ...sanctions.publicSanction(user) };
+  // Suppression programmée : dates seulement (ni offres mises en pause, ni motif de suspension de l'équipe).
+  const out = { ...rest, id: user._id, ...sanctions.publicSanction(user), deletion: require("../services/accountDeletion").publicDeletion(user.deletion) };
   if (user.role === "nanny") out.trustContactsComplete = trust.isComplete(user);
   return out;
 }

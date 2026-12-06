@@ -56,7 +56,8 @@ async function refreshProviderRating(providerId) {
   return { rating, reviewCount: s?.n || 0 };
 }
 
-const shortName = (u) => (u ? [String(u.firstName || "").trim().split(/\s+/)[0], u.lastName ? `${String(u.lastName).trim()[0].toUpperCase()}.` : ""].filter(Boolean).join(" ") : "");
+// Compte supprimé (services/accountDeletion.js) : l'avis reste, signé « Famille ISD ».
+const shortName = (u) => (u && String(u.firstName || "") === "Compte supprimé" ? "Famille ISD" : u ? [String(u.firstName || "").trim().split(/\s+/)[0], u.lastName ? `${String(u.lastName).trim()[0].toUpperCase()}.` : ""].filter(Boolean).join(" ") : "");
 
 module.exports = {
   REVIEW_CONTACT, REVIEW_AFTER_DAYS, COMMENT_MAX, reviewOpensAt, canReview, readReview, refreshProviderRating, shortName };

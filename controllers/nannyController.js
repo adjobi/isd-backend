@@ -73,6 +73,9 @@ exports.getNannies = async (req, res) => {
       // Comptes fermés ou en attente de décision (anti-fraude) : jamais proposés.
       bannedAt: null,
       banPending: { $ne: true },
+      // Suppression programmée ou compte anonymisé : jamais proposés.
+      deletion: null,
+      deletedAt: null,
       city: { $regex: escapeRegex(city), $options: "i" },
     };
     if (minPrice !== undefined || maxPrice !== undefined) {

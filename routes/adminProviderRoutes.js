@@ -22,7 +22,7 @@ const GAPS = ["all", "photo", "identity", "profile"];
 const PROVIDER_ROLES = ["nanny", "tutor"];
 
 const base = (now) => ({
-  role: { $in: PROVIDER_ROLES }, bannedAt: null, banPending: { $ne: true }, isAdmin: { $ne: true }, teamOnly: { $ne: true },
+  role: { $in: PROVIDER_ROLES }, bannedAt: null, banPending: { $ne: true }, deletion: null, deletedAt: null, isAdmin: { $ne: true }, teamOnly: { $ne: true },
   createdAt: { $lt: new Date(now - MIN_DAYS * DAY_MS), $gte: new Date(now - MAX_DAYS * DAY_MS) },
 });
 const PHOTO_GAP = { $or: [{ photo: "" }, { photo: null }] };

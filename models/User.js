@@ -104,6 +104,20 @@ const userSchema = new mongoose.Schema(
     restrictedUntil: { type: Date, default: null },
     banPending: { type: Boolean, default: false },        // en attente de la décision de l'équipe ISD
     bannedAt: { type: Date, default: null },              // compte fermé : connexion et jetons refusés
+    // Suppression demandée par le titulaire (services/accountDeletion.js) : compte désactivé pendant
+    // le délai de rétractation, puis anonymisé (deletedAt). Absent tant qu'aucune demande n'est en cours.
+    deletion: {
+      type: new mongoose.Schema({
+        requestedAt: Date, effectiveAt: Date, reason: { type: String, default: "", maxlength: 300 },
+        remindedAt: { type: Date, default: null },
+        suspendedAt: { type: Date, default: null }, suspendedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+        suspendReason: { type: String, default: "", maxlength: 300 },
+        blockedAt: { type: Date, default: null }, blockers: { type: [String], default: [] },
+        pausedOffers: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
+      }, { _id: false }),
+      default: undefined,
+    },
+    deletedAt: { type: Date, default: null },             // compte anonymisé : plus de connexion possible
     // Historique des tentatives (extraits MASQUÉS), 50 dernières : réservé à l'équipe ISD.
     // Anciens téléphones / emails du compte, en HMAC (services/blocklist.js) : ajoutés à la liste
     // d'interdiction si le compte est fermé. Jamais en clair.

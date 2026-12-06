@@ -31,6 +31,8 @@ function matchFilter(offer, also = []) {
     role: offer.serviceType,
     bannedAt: null,
     banPending: { $ne: true },
+    deletion: null, // suppression programmée : compte désactivé
+    deletedAt: null,
     availability: "available",
     city: { $regex: `^\\s*${escapeRegex(String(offer.city || "").trim())}\\s*$`, $options: "i" },
     _id: { $nin: exclude },

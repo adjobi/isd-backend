@@ -41,7 +41,7 @@ describe("Espace ISD : familles à accompagner", () => {
     const closedIds = [new mongoose.Types.ObjectId(FAM2)];
     const f = situationFilter("all", now, closedIds, [FAM1]);
     const [base, s] = f.$and;
-    assert.deepEqual(base, { role: "family", bannedAt: null, banPending: { $ne: true }, isAdmin: { $ne: true }, teamOnly: { $ne: true } });
+    assert.deepEqual(base, { role: "family", bannedAt: null, banPending: { $ne: true }, deletion: null, deletedAt: null, isAdmin: { $ne: true }, teamOnly: { $ne: true } });
     const [nooffer, closed] = s.$or;
     assert.equal(nooffer.createdAt.$lt.toISOString(), "2026-12-03T00:00:00.000Z");
     assert.equal(nooffer.createdAt.$gte.toISOString(), "2026-09-07T00:00:00.000Z");

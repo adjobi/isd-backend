@@ -79,11 +79,14 @@ const familiesFollowUp = require("./adminFamilyRoutes");
 router.use("/families", familiesFollowUp);
 // Suivi des garanties de remplacement (routes/adminGuaranteeRoutes.js).
 const guaranteesFollowUp = require("./adminGuaranteeRoutes");
+const deletionsFollowUp = require("./adminDeletionRoutes");
 router.use("/guarantees", guaranteesFollowUp);
 // Activité de l'équipe, Administrateur seulement (routes/adminTeamRoutes.js).
 router.use("/team-activity", require("./adminTeamRoutes"));
 // Vérifier un téléphone ou un email dans la liste d'interdiction (routes/adminBlocklistRoutes.js).
 router.use("/blocklist", require("./adminBlocklistRoutes"));
+// Suppressions de compte demandées par leurs titulaires (routes/adminDeletionRoutes.js).
+router.use("/deletions", deletionsFollowUp);
 const teamNotes = require("../services/teamNotes");
 
 // ================================
@@ -96,7 +99,7 @@ router.get("/today", async (req, res) => {
     const { STATE_FILTERS } = require("./adminPaymentRoutes");
     const ReceivedPayment = require("../models/ReceivedPayment");
     const count = (Model, filter) => Model.countDocuments(filter);
-    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate, families, guarantees] = await Promise.all([
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers, supportLate, families, guarantees, deletions] = await Promise.all([
       count(Invoice, { status: "submitted" }),
       count(Invoice, { status: { $in: UNPAID } }),
       count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
@@ -114,8 +117,9 @@ router.get("/today", async (req, res) => {
       count(SupportRequest, supportThread.lateFilter(now)),
       familiesFollowUp.todayCounts(now),
       guaranteesFollowUp.todayCounts(now),
+      deletionsFollowUp.todayCounts(),
     ]);
-    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate, ...families, ...guarantees });
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers, supportLate, ...families, ...guarantees, ...deletions });
   } catch (err) {
     return serverError(res, err);
   }

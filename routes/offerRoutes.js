@@ -153,6 +153,9 @@ async function loadApplication(req, res, { offerId, providerId, roles = ["family
   if (actor === "provider" && providerId !== req.user.id) { res.status(403).json({ message: "Non autorisé" }); return {}; }
   const app = offer.applications.find((a) => idOf(a.provider) === providerId);
   if (!app) { res.status(404).json({ message: "Candidature introuvable" }); return {}; }
+  // L'autre partie a programmé la suppression de son compte (ou l'a supprimé) : plus d'accord possible.
+  const other = await sanctions.getStatus(actor === "family" ? providerId : idOf(offer.family));
+  if (other?.deletionPending || other?.deleted) { res.status(409).json({ code: "party_deleting", message: "Ce compte est en cours de suppression : la candidature ne peut plus avancer." }); return {}; }
   return { actor, offer, app };
 }
 

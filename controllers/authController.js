@@ -293,6 +293,8 @@ function session(user, { team = false, mfa = false, trustComplete } = {}) {
       twoFactorEnabled: !!user.twoFactorEnabled,
       ...(user.role === "nanny" ? { trustContactsComplete: !!trustComplete } : {}),
       ...sanctions.publicSanction(user),
+      // Suppression programmée : l'app propose aussitôt de l'annuler.
+      deletion: require("../services/accountDeletion").publicDeletion(user.deletion),
     },
   };
 }

@@ -74,11 +74,13 @@ const CACHE_MAX = 10000;
 const cache = new Map();
 
 // Lecture en base ; sans connexion (tests unitaires sans base), aucune sanction connue.
-// Compte introuvable (supprimé) : { deleted: true }, mis en cache comme le reste (30 s).
+// Compte introuvable ou anonymisé : { deleted: true }, mis en cache comme le reste (30 s).
 async function loadStatus(userId) {
   if (mongoose.connection.readyState !== 1) return null;
-  const u = await User.findById(userId).select("bannedAt banPending restrictedUntil").lean();
-  return u || { deleted: true };
+  const u = await User.findById(userId).select("bannedAt banPending restrictedUntil deletedAt deletion.requestedAt").lean();
+  if (!u || u.deletedAt) return { deleted: true }; // compte anonymisé (services/accountDeletion.js)
+  // Suppression programmée : compte désactivé (écritures refusées, middleware/restriction.js).
+  return { bannedAt: u.bannedAt, banPending: u.banPending, restrictedUntil: u.restrictedUntil, deletionPending: !!u.deletion?.requestedAt };
 }
 
 async function getStatus(userId) {

@@ -22,7 +22,7 @@ const SITUATIONS = ["all", "nooffer", "closed"];
 const ago = (now, days) => new Date(now - days * DAY_MS);
 const daysSince = (now, d) => Math.floor((now - new Date(d)) / DAY_MS);
 
-const base = () => ({ role: "family", bannedAt: null, banPending: { $ne: true }, isAdmin: { $ne: true }, teamOnly: { $ne: true } });
+const base = () => ({ role: "family", bannedAt: null, banPending: { $ne: true }, deletion: null, deletedAt: null, isAdmin: { $ne: true }, teamOnly: { $ne: true } });
 const noOfferWindow = (now) => ({ $lt: ago(now, NOOFFER_DAYS.min), $gte: ago(now, NOOFFER_DAYS.max) });
 const closedWindow = (now) => ({ $lt: ago(now, CLOSED_DAYS.min), $gte: ago(now, CLOSED_DAYS.max) });
 

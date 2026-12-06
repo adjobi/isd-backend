@@ -125,6 +125,25 @@ describe("Espace ISD : recherche et fiche", () => {
     assert.equal(created.mock.callCount(), 1);
     assert.equal(created.mock.calls[0].arguments[0].action, "user_viewed");
     assert.equal(created.mock.calls[0].arguments[0].details.userId, NANNY_ID);
+    assert.equal(r.body.deletion, null);
+  });
+
+  test("fiche : suppression demandée (dates, suspension ; ni motif de l'équipe ni offres en pause) ; compte anonymisé", async () => {
+    const at = new Date("2026-12-01T10:00:00Z");
+    for (const [extra, expected] of [
+      [{ deletion: { requestedAt: at, effectiveAt: at, suspendedAt: at, suspendReason: "Litige", pausedOffers: ["x"] } }, { requestedAt: at.toISOString(), effectiveAt: at.toISOString(), suspended: true }],
+      [{ deletedAt: at, deletion: { requestedAt: at }, email: "supprime-x@supprime.isd", phone: "supprimé" }, { deletedAt: at.toISOString() }],
+    ]) {
+      mock.restoreAll();
+      users({ _id: FAMILY_ID, role: "family", firstName: "Awa", ...extra });
+      for (const M of [UserActivity, IdentityCheck]) mock.method(M, "findOne", () => q(null));
+      for (const M of [Contract, Invoice, Report, SupportRequest, MissionReview, Offer, User, TeamNote, AdminLog]) mock.method(M, "find", () => q([]));
+      mock.method(AdminLog, "create", async (d) => d);
+      const r = await as("get", `/api/admin/users/${FAMILY_ID}`, ADMIN);
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      assert.deepEqual(r.body.deletion, expected);
+      if (expected.deletedAt) assert.deepEqual([r.body.user.email, r.body.user.phone], ["", ""], "anonymisé : ni adresse technique ni téléphone");
+    }
   });
 
   test("fiche : identifiant invalide ou compte inconnu (404), sans journal", async () => {

@@ -63,7 +63,7 @@ function publicProfile(u) {
 
 const providerFilter = (service, commune) => {
   // Comptes fermés ou en attente de décision (anti-fraude) : jamais montrés.
-  const f = { role: { $in: service ? [service] : SERVICES }, bannedAt: null, banPending: { $ne: true } };
+  const f = { role: { $in: service ? [service] : SERVICES }, bannedAt: null, banPending: { $ne: true }, deletion: null, deletedAt: null };
   if (commune) f.commune = new RegExp(`^${escapeRegex(commune)}$`, "i");
   return f;
 };
@@ -98,7 +98,7 @@ router.get("/providers", async (req, res) => {
 router.get("/providers/:id/photo", async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).end();
-    const u = await User.findOne({ _id: req.params.id, role: { $in: SERVICES }, photoPublic: true, photoStatus: { $ne: "pending_review" }, bannedAt: null, banPending: { $ne: true } }).select("photo").lean();
+    const u = await User.findOne({ _id: req.params.id, role: { $in: SERVICES }, photoPublic: true, photoStatus: { $ne: "pending_review" }, bannedAt: null, banPending: { $ne: true }, deletion: null, deletedAt: null }).select("photo").lean();
     const m = u && /^data:image\/(jpeg|png);base64,(.+)$/.exec(u.photo || "");
     if (!m) return res.status(404).end();
     res.set({ "Content-Type": `image/${m[1]}`, "Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff" });

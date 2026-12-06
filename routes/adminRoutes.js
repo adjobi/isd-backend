@@ -70,6 +70,9 @@ router.use("/offers", offersFollowUp);
 router.use("/notes", require("./adminNoteRoutes"));
 // Export comptable mensuel (routes/adminExportRoutes.js).
 router.use("/exports", require("./adminExportRoutes"));
+// Prestataires à accompagner (routes/adminProviderRoutes.js).
+const providersFollowUp = require("./adminProviderRoutes");
+router.use("/providers", providersFollowUp);
 const teamNotes = require("../services/teamNotes");
 
 // ================================
@@ -82,7 +85,7 @@ router.get("/today", async (req, res) => {
     const { STATE_FILTERS } = require("./adminPaymentRoutes");
     const ReceivedPayment = require("../models/ReceivedPayment");
     const count = (Model, filter) => Model.countDocuments(filter);
-    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue] = await Promise.all([
+    const [payments, unpaid, unpaidLate, support, identity, banPending, photos, reports, receivedLow, overpaid, mission, offers, remindersDue, providers] = await Promise.all([
       count(Invoice, { status: "submitted" }),
       count(Invoice, { status: { $in: UNPAID } }),
       count(Invoice, { status: { $in: UNPAID }, createdAt: { $lt: lateBefore } }),
@@ -96,8 +99,9 @@ router.get("/today", async (req, res) => {
       missions.todayCounts(now),
       offersFollowUp.todayCounts(now),
       teamNotes.countDue(now),
+      providersFollowUp.todayCounts(now),
     ]);
-    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue });
+    return res.json({ payments, unpaid, unpaidLate, lateDays: LATE_DAYS, support, identity, banPending, photos, reports, receivedLow, overpaid, ...mission, ...offers, remindersDue, ...providers });
   } catch (err) {
     return serverError(res, err);
   }

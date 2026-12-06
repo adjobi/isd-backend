@@ -56,7 +56,9 @@ describe("Espace ISD : aujourd'hui et factures impayées", () => {
     const inv = mock.method(Invoice, "countDocuments", async (f) => (f.status === "submitted" ? 2 : f.createdAt ? 1 : 3));
     mock.method(SupportRequest, "countDocuments", async () => 4);
     mock.method(IdentityCheck, "countDocuments", async () => 5);
-    mock.method(User, "countDocuments", async (f) => (f.banPending ? 6 : 7));
+    mock.method(User, "countDocuments", async (f) => (f.$and ? 15 : f.banPending ? 6 : 7));
+    mock.method(IdentityCheck, "distinct", async () => []);
+    mock.method(AdminLog, "distinct", async () => []);
     mock.method(Report, "countDocuments", async () => 8);
     mock.method(ReceivedPayment, "countDocuments", async (f) => (f.overpaidBy ? 9 : 10));
     mock.method(Contract, "countDocuments", async () => 11);
@@ -66,7 +68,7 @@ describe("Espace ISD : aujourd'hui et factures impayées", () => {
     mock.method(SalaryPayment, "find", (f) => q(f.status === "disputed" ? [{ contractId: "c1", dueDate: "2026-12-05", status: "disputed" }] : []));
     const res = await as("get", "/api/admin/today", ADMIN);
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.deepEqual(res.body, { payments: 2, unpaid: 3, unpaidLate: 1, lateDays: 3, support: 4, identity: 5, banPending: 6, photos: 7, reports: 8, receivedLow: 10, overpaid: 9, salaryDisputes: 1, missionsPending: 11, pendingDays: 7, offersUnanswered: 12, offersStalled: 13, remindersDue: 14 });
+    assert.deepEqual(res.body, { payments: 2, unpaid: 3, unpaidLate: 1, lateDays: 3, support: 4, identity: 5, banPending: 6, photos: 7, reports: 8, receivedLow: 10, overpaid: 9, salaryDisputes: 1, missionsPending: 11, pendingDays: 7, offersUnanswered: 12, offersStalled: 13, remindersDue: 14, providersToHelp: 15 });
     const late = inv.mock.calls.find((c) => c.arguments[0].createdAt).arguments[0];
     assert.deepEqual(late.status, { $in: ["pending", "rejected"] });
     assert.ok(Date.now() - late.createdAt.$lt.getTime() >= 3 * DAY - 1000);

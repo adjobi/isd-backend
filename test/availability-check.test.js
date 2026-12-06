@@ -73,8 +73,11 @@ describe("Espace ISD : statuts à vérifier", () => {
     team();
     mock.method(Contract, "distinct", async () => [NANNY_ID]);
     mock.method(User, "countDocuments", async () => 3);
+    // Dates fixées avant la requête (avec une marge) : le serveur prend « maintenant » juste après.
+    const MARGIN = 60000;
+    const [statusAt, activeAt, remindedAt] = [60, 30, 3].map((d) => new Date(Date.now() - d * DAY - MARGIN));
     mock.method(User, "find", () => q([{ _id: NANNY_ID, firstName: "Aya", lastName: "Kouassi", role: "nanny", availability: "available", email: "aya@exemple.ci", phone: "0701020304",
-      availabilityUpdatedAt: new Date(Date.now() - 60 * DAY), lastActiveAt: new Date(Date.now() - 30 * DAY), availabilityRemindedAt: new Date(Date.now() - 3 * DAY), commune: "Cocody" }]));
+      availabilityUpdatedAt: statusAt, lastActiveAt: activeAt, availabilityRemindedAt: remindedAt, commune: "Cocody" }]));
     const r = await as("get", "/api/admin/availability?view=inactive", null, VIEWER_ID);
     assert.equal(r.status, 200, JSON.stringify(r.body));
     const [it] = r.body.items;

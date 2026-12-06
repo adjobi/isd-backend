@@ -265,6 +265,7 @@ describe("Rapprochement automatique", () => {
     assert.equal(g.body.invoice.review.state, "verifying");
     assert.equal(g.body.payment.steps.length, 5);
     assert.match(g.body.payment.steps[1], /Envoyez exactement 3 000 FCFA au numéro ISD/);
+    assert.equal(g.body.payment.steps[2], "Faites une capture de l'écran de confirmation de paiement (ou téléchargez le reçu de paiement).");
 
     const add = await received();
     assert.equal(add.status, 201, JSON.stringify(add.body));

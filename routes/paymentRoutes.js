@@ -104,8 +104,8 @@ const francs = (n) => `${String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3}
 const paymentSteps = (invoice) => [
   "Ouvrez votre application Mobile Money (Wave, Orange Money, MTN MoMo ou Moov Money).",
   `Envoyez exactement ${invoice ? francs(invoice.amount) : "le montant de la facture"} au numéro ISD.`,
-  "Faites une capture de l'écran de confirmation (ou gardez le SMS reçu).",
-  "Ajoutez la capture ici.",
+  "Faites une capture de l'écran de confirmation de paiement (ou téléchargez le reçu de paiement).",
+  "Ajoutez la capture (ou le reçu) ici.",
   "Vérifiez l'identifiant de transaction et l'opérateur, puis Envoyer.",
 ];
 

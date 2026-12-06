@@ -5,6 +5,7 @@
 // Aucune IA, aucune donnée de la famille transmise : la notification ne contient ni nom, ni
 // description, seulement le type de mission et la ville (celle du prestataire).
 const User = require("../models/User");
+const Offer = require("../models/Offer");
 const Notification = require("../models/Notification");
 const { PUBLIC_PROVIDER_FIELDS } = require("../controllers/nannyController");
 const { maskNames } = require("../utils/names");
@@ -24,8 +25,8 @@ const DURATION = { short: "mission courte", long: "longue durée" };
 
 // Prestataires qui peuvent répondre à l'offre : bon métier, même ville, disponibles, compte en règle,
 // une matière commune pour un répétiteur ; ni la famille, ni les candidats déjà présents.
-function matchFilter(offer) {
-  const exclude = [idOf(offer.family), ...(offer.applications || []).map((a) => idOf(a.provider))].filter(Boolean);
+function matchFilter(offer, also = []) {
+  const exclude = [idOf(offer.family), ...(offer.applications || []).map((a) => idOf(a.provider)), ...also].filter(Boolean);
   const filter = {
     role: offer.serviceType,
     bannedAt: null,
@@ -59,10 +60,18 @@ async function familyCommune(offer) {
   return fam?.commune || "";
 }
 
+// Offre de remplacement (garantie) : le prestataire remplacé n'est jamais reproposé à la famille.
+async function formerProviders(offer) {
+  if (!offer?.replacementOf) return [];
+  const original = await Offer.findById(offer.replacementOf).select("acceptedProvider").lean();
+  return original?.acceptedProvider ? [idOf(original.acceptedProvider)] : [];
+}
+
 // Profils correspondants, classés.
 async function candidates(offer, fields = PUBLIC_PROVIDER_FIELDS) {
+  const former = await formerProviders(offer);
   const [list, commune] = await Promise.all([
-    User.find(matchFilter(offer)).select(fields).limit(CANDIDATES).lean(),
+    User.find(matchFilter(offer, former)).select(fields).limit(CANDIDATES).lean(),
     familyCommune(offer),
   ]);
   return rank(list || [], offer, commune);
@@ -120,8 +129,10 @@ async function invite(offer, providerId, now = new Date(), { by = "family", admi
   if (invitations.some((i) => idOf(i.provider) === String(providerId))) return { status: 409, message: "Ce prestataire est déjà invité." };
   if (invitations.length >= INVITES_MAX) return { status: 409, message: `${INVITES_MAX} prestataires ont déjà été invités pour cette offre.` };
   if ((offer.applications || []).some((a) => idOf(a.provider) === String(providerId))) return { status: 409, message: "Ce prestataire a déjà postulé." };
-  // Mêmes critères que les suggestions : on n'invite qu'un profil qui correspond à l'offre.
-  const match = await User.findOne({ ...matchFilter(offer), _id: providerId }).select("_id").lean();
+  // Mêmes critères que les suggestions : on n'invite qu'un profil qui correspond à l'offre
+  // (jamais le prestataire remplacé au titre de la garantie).
+  const former = await formerProviders(offer);
+  const match = former.includes(String(providerId)) ? null : await User.findOne({ ...matchFilter(offer), _id: providerId }).select("_id").lean();
   if (!match) return { status: 404, message: "Ce prestataire n'est pas disponible pour cette offre." };
   const team = by === "team";
   offer.invitations = [...invitations, team ? { provider: providerId, at: now, by: "team", byUser: adminId } : { provider: providerId, at: now }];

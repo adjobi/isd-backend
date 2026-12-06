@@ -164,4 +164,25 @@ describe("Espace ISD : proposer des prestataires pour une offre", () => {
     assert.deepEqual(res.body.map((o) => [o.invitedMe, o.invitedMeBy]), [[true, "team"], [false, null], [true, "family"]]);
     assert.ok(!JSON.stringify(res.body).includes(P(4)), "les autres invités restent cachés");
   });
+
+  test("offre de remplacement : le prestataire remplacé n'est jamais reproposé ni invitable", async () => {
+    team();
+    const FORMER = P(8);
+    const doc = offerDoc({ replacementOf: "64b0000000000000000000b9" });
+    mock.method(Offer, "findById", (id) => q(String(id) === OFFER_ID ? doc : { _id: id, acceptedProvider: FORMER }));
+    let filter;
+    mock.method(User, "find", (f) => { filter = f; return q([provider(1)]); });
+    mock.method(UserActivity, "aggregate", async () => []);
+    mock.method(AdminLog, "find", () => q([]));
+    const res = await get();
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.ok(filter._id.$nin.includes(FORMER), "exclu du classement");
+    const notes = mock.method(Notification, "create", async (d) => d);
+    const match = mock.method(User, "findOne", () => q({ _id: FORMER }));
+    const r = await invite(8);
+    assert.equal(r.status, 404);
+    assert.equal(match.mock.callCount(), 0);
+    assert.equal(notes.mock.callCount(), 0);
+    assert.equal(doc.saves, 0);
+  });
 });
